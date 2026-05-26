@@ -18,10 +18,10 @@ async function request(method, path, data = null) {
     });
     return res.data;
   } catch (err) {
-    const msg =
-      err.code === 'ECONNREFUSED'
-        ? 'NT8 not reachable — ensure NinjaTrader 8 is running with the NinjaTraderHttpServer AddOn active'
-        : err.response?.data?.error ?? err.message;
+    const ntOffline = ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND'];
+    const msg = ntOffline.includes(err.code)
+      ? 'NT8 not reachable — ensure NinjaTrader 8 is running with the NinjaTraderHttpServer AddOn active'
+      : err.response?.data?.error ?? err.message;
     throw new Error(msg);
   }
 }
