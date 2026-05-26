@@ -1,380 +1,318 @@
-#!/usr/bin/env node
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import * as api from './api.js';
 
-/**
- * NinjaTrader MCP Server
- * Provides Claude Code with tools to interact with NinjaTrader trading platform
- * 
- * Supports two modes:
- * - local: Connects to NinjaTrader Desktop running locally with Add-On
- * - cloud: Uses NinjaTrader Ecosystem API
- */
+// ── MCP Server ────────────────────────────────────────────────────────────────
+const server = new Server(
+  { name: 'ninjatrader-mcp', version: '2.0.0' },
+  { capabilities: { tools: {} } },
+);
 
-const readline = require('readline');
-const NinjaTraderAPI = require('./api');
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
-const api = new NinjaTraderAPI();
-
-// MCP Protocol helpers
-const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: false
+server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const { name, arguments: args = {} } = req.params;
+  try {
+    const result = await dispatch(name, args);
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: err.message }],
+    };
+  }
 });
 
-let messageBuffer = '';
+// ── Tool dispatch ─────────────────────────────────────────────────────────────
+async function dispatch(name, a) {
+  switch (name) {
+    // Health
+    case 'nt_health_check':      return api.healthCheck();
 
-rl.on('line', (line) => {
-    if (line.trim() === '') return;
-    messageBuffer += line;
-    
-    try {
-        const message = JSON.parse(messageBuffer);
-        messageBuffer = '';
-        handleMessage(message);
-    } catch (e) {
-        // Continue buffering
-    }
-});
+    // Accounts
+    case 'nt_accounts':          return api.getAccounts();
+    case 'nt_account_balance':   return api.getAccountBalance(a.accountId);
 
-async function handleMessage(message) {
-    const { method, id, params } = message;
+    // Positions
+    case 'nt_positions':         return api.getPositions(a.accountId);
+    case 'nt_position':          return api.getPosition(a.accountId, a.instrument);
 
-    switch (method) {
-        case 'initialize':
-            sendResponse(id, {
-                protocolVersion: '2024-11-05',
-                capabilities: { tools: {} },
-                serverInfo: { name: 'ninjatrader-mcp', version: '1.0.0' }
-            });
-            break;
+    // Orders
+    case 'nt_orders':            return api.getOrders(a.accountId, a.status);
+    case 'nt_place_order':       return api.placeOrder(a);
+    case 'nt_modify_order':      return api.modifyOrder(a);
+    case 'nt_cancel_order':      return api.cancelOrder({ orderId: a.orderId, accountId: a.accountId });
+    case 'nt_cancel_all_orders': return api.cancelAllOrders({ accountId: a.accountId });
 
-        case 'tools/list':
-            sendResponse(id, { tools: TOOL_DEFINITIONS });
-            break;
+    // Market data
+    case 'nt_quote':             return api.getQuote(a.symbol);
+    case 'nt_historical_bars':   return api.getHistoricalBars(a.symbol, a.interval, a.bars);
+    case 'nt_market_depth':      return api.getMarketDepth(a.symbol);
+    case 'nt_search_instruments':return api.searchInstruments(a.query);
 
-        case 'tools/call':
-            await handleToolCall(id, params);
-            break;
+    // NinjaScript
+    case 'nt_indicator_values':  return api.getIndicatorValues(a.symbol, a.indicatorName);
+    case 'nt_chart_state':       return api.getChartState();
 
-        case 'notifications/initialized':
-            break;
+    // Trading-specific (new)
+    case 'nt_markov_regime':     return api.readMarkovCsv(a.instrument ?? 'MNQ');
+    case 'nt_backtest_pnl':      return api.readBacktestCsv(a.filename, a.lastN ?? 20);
+    case 'nt_daily_snapshot':    return api.getDailySnapshot(a.accountId);
 
-        default:
-            console.error('Unknown method:', method);
-    }
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
 }
 
-async function handleToolCall(id, params) {
-    const { name, arguments: args } = params;
-    
-    try {
-        let result;
-        
-        switch (name) {
-            // ========== ACCOUNT TOOLS ==========
-            case 'nt_accounts':
-                result = await api.getAccounts();
-                break;
+// ── Tool definitions ──────────────────────────────────────────────────────────
+const TOOLS = [
+  // ── Health ──
+  {
+    name: 'nt_health_check',
+    description: 'Verify NinjaTrader 8 is running and the HTTP AddOn is responding.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 
-            case 'nt_account_info':
-                result = await api.getAccountInfo(args?.accountId);
-                break;
-
-            case 'nt_account_balance':
-                result = await api.getAccountBalance(args?.accountId);
-                break;
-
-            // ========== POSITION TOOLS ==========
-            case 'nt_positions':
-                result = await api.getPositions(args?.accountId);
-                break;
-
-            case 'nt_position':
-                result = await api.getPosition(args?.accountId, args?.instrument);
-                break;
-
-            // ========== ORDER TOOLS ==========
-            case 'nt_orders':
-                result = await api.getOrders(args?.accountId, args?.status);
-                break;
-
-            case 'nt_place_order':
-                result = await api.placeOrder({
-                    accountId: args?.accountId,
-                    instrument: args?.instrument,
-                    quantity: args?.quantity,
-                    orderType: args?.orderType || 'Market',
-                    action: args?.action || 'Buy',
-                    limitPrice: args?.limitPrice,
-                    stopPrice: args?.stopPrice
-                });
-                break;
-
-            case 'nt_modify_order':
-                result = await api.modifyOrder(args?.orderId, {
-                    quantity: args?.quantity,
-                    limitPrice: args?.limitPrice,
-                    stopPrice: args?.stopPrice
-                });
-                break;
-
-            case 'nt_cancel_order':
-                result = await api.cancelOrder(args?.orderId);
-                break;
-
-            case 'nt_cancel_all_orders':
-                result = await api.cancelAllOrders(args?.accountId);
-                break;
-
-            // ========== MARKET DATA TOOLS ==========
-            case 'nt_quote':
-                result = await api.getQuote(args?.symbol);
-                break;
-
-            case 'nt_historical_bars':
-                result = await api.getHistoricalBars(args?.symbol, args?.interval, args?.bars);
-                break;
-
-            case 'nt_market_depth':
-                result = await api.getMarketDepth(args?.symbol);
-                break;
-
-            case 'nt_search_instruments':
-                result = await api.searchInstruments(args?.query);
-                break;
-
-            // ========== NINJASCRIPT TOOLS (Local Only) ==========
-            case 'nt_indicator_values':
-                result = await api.getIndicatorValues(args?.symbol, args?.indicatorName);
-                break;
-
-            case 'nt_chart_state':
-                result = await api.getChartState();
-                break;
-
-            case 'nt_execute_strategy':
-                result = await api.executeNinjaScript(args?.strategy, args?.parameters);
-                break;
-
-            // ========== HEALTH CHECK ==========
-            case 'nt_health_check':
-                result = await api.healthCheck();
-                break;
-
-            default:
-                result = { success: false, error: `Unknown tool: ${name}` };
-        }
-
-        sendResponse(id, {
-            content: [{
-                type: 'text',
-                text: JSON.stringify(result, null, 2)
-            }]
-        });
-
-    } catch (error) {
-        sendResponse(id, {
-            content: [{
-                type: 'text',
-                text: JSON.stringify({ success: false, error: error.message })
-            }],
-            isError: true
-        });
-    }
-}
-
-function sendResponse(id, result) {
-    console.log(JSON.stringify({ id, ...result }));
-}
-
-// ========== TOOL DEFINITIONS ==========
-const TOOL_DEFINITIONS = [
-    // Account Tools
-    {
-        name: 'nt_accounts',
-        description: 'List all trading accounts from NinjaTrader',
-        inputSchema: { type: 'object', properties: {} }
+  // ── Accounts ──
+  {
+    name: 'nt_accounts',
+    description: 'List all trading accounts registered in NinjaTrader 8.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'nt_account_balance',
+    description:
+      'Get cash value, buying power, realized PnL, and unrealized PnL for an account. If no accountId is provided, uses the first available account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: { type: 'string', description: 'Account name (optional — defaults to first account)' },
+      },
     },
-    {
-        name: 'nt_account_info',
-        description: 'Get information about a specific account',
-        inputSchema: {
-            type: 'object',
-            properties: { accountId: { type: 'string', description: 'Account ID (optional)' } }
-        }
-    },
-    {
-        name: 'nt_account_balance',
-        description: 'Get balance and margin information for an account',
-        inputSchema: {
-            type: 'object',
-            properties: { accountId: { type: 'string', description: 'Account ID (optional)' } }
-        }
-    },
+  },
 
-    // Position Tools
-    {
-        name: 'nt_positions',
-        description: 'Get all open positions for an account',
-        inputSchema: {
-            type: 'object',
-            properties: { accountId: { type: 'string' } }
-        }
+  // ── Positions ──
+  {
+    name: 'nt_positions',
+    description: 'Get all open positions. Optionally filter by account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: { type: 'string', description: 'Filter by account name (optional)' },
+      },
     },
-    {
-        name: 'nt_position',
-        description: 'Get a specific position by account and instrument',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                accountId: { type: 'string' },
-                instrument: { type: 'string', description: 'Symbol (e.g., "ES 06-24")' }
-            }
-        }
+  },
+  {
+    name: 'nt_position',
+    description: 'Get a specific open position by account and instrument symbol.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: { type: 'string' },
+        instrument: { type: 'string', description: 'e.g. "MNQ 06-26" or "MES 06-26"' },
+      },
     },
+  },
 
-    // Order Tools
-    {
-        name: 'nt_orders',
-        description: 'List all orders, optionally filtered',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                accountId: { type: 'string' },
-                status: { type: 'string', description: 'Filter by status' }
-            }
-        }
+  // ── Orders ──
+  {
+    name: 'nt_orders',
+    description: 'List orders in NinjaTrader. Filter by account or status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: { type: 'string' },
+        status: { type: 'string', description: 'Filter by order state e.g. "Working", "Filled"' },
+      },
     },
-    {
-        name: 'nt_place_order',
-        description: 'Place a new trading order',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                accountId: { type: 'string' },
-                instrument: { type: 'string', description: 'Symbol (e.g., "ES 06-24")' },
-                quantity: { type: 'number' },
-                orderType: { type: 'string', enum: ['Market', 'Limit', 'Stop', 'StopLimit'] },
-                action: { type: 'string', enum: ['Buy', 'Sell'] },
-                limitPrice: { type: 'number' },
-                stopPrice: { type: 'number' }
-            },
-            required: ['instrument', 'quantity', 'action']
-        }
+  },
+  {
+    name: 'nt_place_order',
+    description: 'Submit a new order to NinjaTrader. Supports Market, Limit, Stop, StopLimit.',
+    inputSchema: {
+      type: 'object',
+      required: ['accountId', 'instrument', 'quantity', 'action'],
+      properties: {
+        accountId:   { type: 'string', description: 'Account name' },
+        instrument:  { type: 'string', description: 'e.g. "MNQ 06-26"' },
+        quantity:    { type: 'number', description: 'Number of contracts' },
+        action:      { type: 'string', enum: ['Buy', 'Sell', 'SellShort', 'BuyToCover'] },
+        orderType:   { type: 'string', enum: ['Market', 'Limit', 'Stop', 'StopLimit'], default: 'Market' },
+        limitPrice:  { type: 'number' },
+        stopPrice:   { type: 'number' },
+      },
     },
-    {
-        name: 'nt_modify_order',
-        description: 'Modify an existing order',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                orderId: { type: 'string' },
-                quantity: { type: 'number' },
-                limitPrice: { type: 'number' },
-                stopPrice: { type: 'number' }
-            },
-            required: ['orderId']
-        }
+  },
+  {
+    name: 'nt_modify_order',
+    description: 'Modify an existing working order (cancel + resubmit with new parameters).',
+    inputSchema: {
+      type: 'object',
+      required: ['orderId'],
+      properties: {
+        orderId:    { type: 'string' },
+        accountId:  { type: 'string' },
+        quantity:   { type: 'number' },
+        limitPrice: { type: 'number' },
+        stopPrice:  { type: 'number' },
+      },
     },
-    {
-        name: 'nt_cancel_order',
-        description: 'Cancel a specific order',
-        inputSchema: {
-            type: 'object',
-            properties: { orderId: { type: 'string' } },
-            required: ['orderId']
-        }
+  },
+  {
+    name: 'nt_cancel_order',
+    description: 'Cancel a specific order by order ID.',
+    inputSchema: {
+      type: 'object',
+      required: ['orderId'],
+      properties: {
+        orderId:   { type: 'string' },
+        accountId: { type: 'string' },
+      },
     },
-    {
-        name: 'nt_cancel_all_orders',
-        description: 'Cancel all open orders',
-        inputSchema: {
-            type: 'object',
-            properties: { accountId: { type: 'string' } }
-        }
+  },
+  {
+    name: 'nt_cancel_all_orders',
+    description: 'Cancel all working orders, optionally limited to one account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: { type: 'string' },
+      },
     },
+  },
 
-    // Market Data Tools
-    {
-        name: 'nt_quote',
-        description: 'Get current quote for a symbol',
-        inputSchema: {
-            type: 'object',
-            properties: { symbol: { type: 'string' } },
-            required: ['symbol']
-        }
+  // ── Market data ──
+  {
+    name: 'nt_quote',
+    description: 'Get the current live quote (bid, ask, last, volume) for a symbol. NT8 must be connected to a data feed.',
+    inputSchema: {
+      type: 'object',
+      required: ['symbol'],
+      properties: {
+        symbol: { type: 'string', description: 'e.g. "MNQ", "MES", "ES"' },
+      },
     },
-    {
-        name: 'nt_historical_bars',
-        description: 'Get historical OHLCV bars',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                symbol: { type: 'string' },
-                interval: { type: 'string', default: '1', description: 'Bar interval (1, 5, 15, 60, D)' },
-                bars: { type: 'number', default: 100, description: 'Number of bars' }
-            },
-            required: ['symbol']
-        }
+  },
+  {
+    name: 'nt_historical_bars',
+    description: 'Get historical OHLCV bars for a symbol. Returns up to 500 bars.',
+    inputSchema: {
+      type: 'object',
+      required: ['symbol'],
+      properties: {
+        symbol:   { type: 'string', description: 'e.g. "MNQ", "MES"' },
+        interval: { type: 'string', default: '1', description: 'Bar interval: 1, 5, 10, 15, 30, 60, D' },
+        bars:     { type: 'number', default: 100, description: 'Number of bars to return (max 500)' },
+      },
     },
-    {
-        name: 'nt_market_depth',
-        description: 'Get order book / market depth',
-        inputSchema: {
-            type: 'object',
-            properties: { symbol: { type: 'string' } },
-            required: ['symbol']
-        }
+  },
+  {
+    name: 'nt_market_depth',
+    description: 'Get order book / level 2 market depth for a symbol.',
+    inputSchema: {
+      type: 'object',
+      required: ['symbol'],
+      properties: {
+        symbol: { type: 'string' },
+      },
     },
-    {
-        name: 'nt_search_instruments',
-        description: 'Search for instruments by name or symbol',
-        inputSchema: {
-            type: 'object',
-            properties: { query: { type: 'string' } },
-            required: ['query']
-        }
+  },
+  {
+    name: 'nt_search_instruments',
+    description: 'Search for instruments in NinjaTrader by name or symbol (returns up to 50 results).',
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: 'Partial name or symbol, e.g. "MNQ", "micro", "ES"' },
+      },
     },
+  },
 
-    // NinjaScript Tools (Local Mode Only)
-    {
-        name: 'nt_indicator_values',
-        description: 'Get current indicator values from chart (local mode only)',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                symbol: { type: 'string' },
-                indicatorName: { type: 'string' }
-            },
-            required: ['symbol', 'indicatorName']
-        }
+  // ── NinjaScript ──
+  {
+    name: 'nt_indicator_values',
+    description: 'Read the current value of an indicator applied to an open NinjaTrader chart. The chart must be open and the indicator must be applied to it.',
+    inputSchema: {
+      type: 'object',
+      required: ['symbol', 'indicatorName'],
+      properties: {
+        symbol:        { type: 'string', description: 'Instrument shown in the chart, e.g. "MNQ 06-26"' },
+        indicatorName: { type: 'string', description: 'Exact indicator name as shown in the chart' },
+      },
     },
-    {
-        name: 'nt_chart_state',
-        description: 'Get current chart state - symbol, timeframe, indicators (local mode only)',
-        inputSchema: { type: 'object', properties: {} }
-    },
-    {
-        name: 'nt_execute_strategy',
-        description: 'Execute a NinjaScript strategy (local mode only)',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                strategy: { type: 'string' },
-                parameters: { type: 'object' }
-            },
-            required: ['strategy']
-        }
-    },
+  },
+  {
+    name: 'nt_chart_state',
+    description: 'List all currently open NinjaTrader chart windows with their instrument and timeframe.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 
-    // Health Check
-    {
-        name: 'nt_health_check',
-        description: 'Verify connection to NinjaTrader',
-        inputSchema: { type: 'object', properties: {} }
-    }
+  // ── Trading-specific (new) ──
+  {
+    name: 'nt_markov_regime',
+    description:
+      'Read the most recent Markov regime classification for MNQ or MES. ' +
+      'Data is written daily by MarkovPublisher.cs to a local CSV file — NT8 does not need to be running. ' +
+      'Returns: Date, Regime (Bull/Bear/Sideways), Signal, BullProb, BearProb, SidewaysProb, IsReady.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instrument: {
+          type: 'string',
+          enum: ['MNQ', 'MES'],
+          default: 'MNQ',
+          description: 'Which instrument to read regime for',
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_backtest_pnl',
+    description:
+      'Read trade-by-trade results from a strategy backtest CSV log. ' +
+      'Returns the last N trades and a summary (total trades, net PnL, win rate). ' +
+      'Default CSV dir: /mnt/c/Claude_Trader/ninja-trade — override with BACKTEST_CSV_DIR env var.',
+    inputSchema: {
+      type: 'object',
+      required: ['filename'],
+      properties: {
+        filename: {
+          type: 'string',
+          description:
+            'CSV filename (not full path), e.g. "ATRTrendRSIConfluence_MNQ_MayOptimized.csv"',
+        },
+        lastN: {
+          type: 'number',
+          default: 20,
+          description: 'Number of most recent trades to return (summary covers all trades)',
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_daily_snapshot',
+    description:
+      'Single call that returns account balance + open positions + Markov regime for both MNQ and MES. ' +
+      'Use this for a quick "how am I doing today?" overview. ' +
+      'Partial failures (e.g. NT8 offline) are returned as { error: message } rather than throwing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accountId: {
+          type: 'string',
+          description: 'Account name (optional — defaults to first account)',
+        },
+      },
+    },
+  },
 ];
 
-console.error('🚀 NinjaTrader MCP Server starting...');
-console.error(`📡 Mode: ${api.mode}`);
-console.error('📡 Ready for MCP connections');
+// ── Start ─────────────────────────────────────────────────────────────────────
+const transport = new StdioServerTransport();
+await server.connect(transport);
+process.stderr.write('NinjaTrader MCP Server v2.0.0 ready\n');
