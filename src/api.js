@@ -88,5 +88,108 @@ export const getIndicatorValues = (sym, name) =>
 
 export const getChartState = () => request('GET', '/api/chart/state');
 
-// ── CSV readers (added in Task 3) ─────────────────────────────────────────────
-// readMarkovCsv, readBacktestCsv, getDailySnapshot
+// ── CSV readers ───────────────────────────────────────────────────────────────
+
+/**
+ * Read the most recent Markov regime row for one instrument.
+ * @param {'MNQ'|'MES'} instrument
+ * @param {string} [csvDir] - override CSV_DIR (used in tests)
+ */
+export function readMarkovCsv(instrument = 'MNQ', csvDir = CSV_DIR) {
+  const file = join(csvDir, `markov_regime_${instrument.toUpperCase()}.csv`);
+  if (!existsSync(file)) {
+    return { regime: 'unknown', note: `CSV not found: ${file}` };
+  }
+  try {
+    const lines = readFileSync(file, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) return { regime: 'unknown', note: 'CSV has no data rows' };
+    const headers = lines[0].split(',').map((h) => h.trim());
+    // Most recent row = last non-empty line
+    const row = lines[lines.length - 1].split(',').map((v) => v.trim());
+    return Object.fromEntries(headers.map((h, i) => [h, row[i] ?? '']));
+  } catch (err) {
+    return { regime: 'unknown', note: err.message };
+  }
+}
+
+/**
+ * Read the last N trades from a strategy backtest CSV log.
+ * @param {string} filename  - filename only (e.g. 'ATRTrendRSIConfluence_MNQ_MayOptimized.csv')
+ * @param {number} [lastN=20]
+ * @param {string} [csvDir]  - override CSV_DIR (used in tests)
+ */
+export function readBacktestCsv(filename, lastN = 20, csvDir = CSV_DIR) {
+  const file = join(csvDir, filename);
+  if (!existsSync(file)) {
+    return { trades: [], summary: null, note: `CSV not found: ${file}` };
+  }
+  try {
+    const lines = readFileSync(file, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) return { trades: [], summary: null, note: 'CSV has no data rows' };
+
+    const headers = lines[0].split(',').map((h) => h.trim());
+    const rows = lines.slice(1).map((l) => {
+      const vals = l.split(',').map((v) => v.trim());
+      return Object.fromEntries(headers.map((h, i) => [h, vals[i] ?? '']));
+    });
+
+    // Summary — find PnL column by common name patterns
+    const pnlKey = headers.find((h) => /^(pnl|profit|net|NetPnL|PnL)$/i.test(h));
+    let netPnl = null;
+    let wins = 0;
+    let losses = 0;
+    if (pnlKey) {
+      const pnls = rows.map((r) => parseFloat(r[pnlKey])).filter((n) => !isNaN(n));
+      netPnl = +pnls.reduce((a, b) => a + b, 0).toFixed(2);
+      wins = pnls.filter((n) => n > 0).length;
+      losses = pnls.filter((n) => n <= 0).length;
+    }
+
+    return {
+      trades: rows.slice(-lastN),
+      summary: {
+        total: rows.length,
+        netPnl,
+        wins,
+        losses,
+        winRate: wins + losses > 0 ? +((wins / (wins + losses)) * 100).toFixed(1) : null,
+      },
+    };
+  } catch (err) {
+    return { trades: [], summary: null, note: err.message };
+  }
+}
+
+// ── Daily snapshot ────────────────────────────────────────────────────────────
+
+/**
+ * Fan-out: account balance + positions + Markov regime for MNQ and MES.
+ * Never throws — failed sub-calls return { error: message }.
+ * @param {string} [accountId]
+ */
+export async function getDailySnapshot(accountId) {
+  const [balance, positions, markovMnq, markovMes] = await Promise.allSettled([
+    getAccountBalance(accountId),
+    getPositions(accountId),
+    Promise.resolve(readMarkovCsv('MNQ')),
+    Promise.resolve(readMarkovCsv('MES')),
+  ]);
+
+  const unwrap = (r) =>
+    r.status === 'fulfilled' ? r.value : { error: r.reason?.message ?? 'unknown error' };
+
+  return {
+    balance: unwrap(balance),
+    positions: unwrap(positions),
+    markov: {
+      MNQ: unwrap(markovMnq),
+      MES: unwrap(markovMes),
+    },
+  };
+}
