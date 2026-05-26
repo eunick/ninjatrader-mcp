@@ -1,371 +1,92 @@
-/**
- * NinjaTrader API Wrapper
- * Handles communication with NinjaTrader Desktop via local server
- * 
- * Note: NinjaTrader Desktop must be running with the NinjaScript Add-On
- * or you can use the Ecosystem API for cloud-based access
- */
+import axios from 'axios';
+import { readFileSync, existsSync } from 'fs';
+import { join } from 'path';
+import 'dotenv/config';
 
-const axios = require('axios');
-const WebSocket = require('ws');
-require('dotenv').config();
+const BASE_URL = process.env.NINJATRADER_LOCAL_URL || 'http://localhost:7890';
+export const CSV_DIR = process.env.BACKTEST_CSV_DIR || '/mnt/c/Claude_Trader/ninja-trade';
 
-class NinjaTraderAPI {
-    constructor() {
-        this.accessToken = null;
-        this.accountId = null;
-        this.ws = null;
-        this.messageHandlers = new Map();
-        
-        // Configuration from environment
-        this.localUrl = process.env.NINJATRADER_LOCAL_URL || 'http://localhost:7890';
-        this.apiKey = process.env.NINJATRADER_API_KEY;
-        this.ecosystemUrl = 'https://api.ninjatrader.com';
-        
-        // Connection mode: 'local' (desktop) or 'cloud' (ecosystem)
-        this.mode = process.env.NINJATRADER_MODE || 'local';
-    }
-
-    // ============ LOCAL CONNECTION (Desktop Add-On) ============
-    
-    async localRequest(method, endpoint, data = null) {
-        try {
-            const config = {
-                method,
-                url: `${this.localUrl}${endpoint}`,
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                timeout: 10000
-            };
-
-            if (data) {
-                config.data = data;
-            }
-
-            const response = await axios(config);
-            return { success: true, data: response.data };
-        } catch (error) {
-            return {
-                success: false,
-                error: error.message,
-                code: error.code
-            };
-        }
-    }
-
-    // ============ CLOUD CONNECTION (Ecosystem API) ============
-    
-    async authenticate() {
-        if (!this.apiKey) {
-            return { success: false, error: 'No API key configured' };
-        }
-
-        try {
-            // Note: Actual auth flow depends on NinjaTrader's Ecosystem API
-            this.accessToken = this.apiKey;
-            return { success: true, accessToken: this.accessToken };
-        } catch (error) {
-            return { success: false, error: error.message };
-        }
-    }
-
-    async cloudRequest(method, endpoint, data = null) {
-        try {
-            const config = {
-                method,
-                url: `${this.ecosystemUrl}${endpoint}`,
-                headers: {
-                    'Authorization': `Bearer ${this.accessToken}`,
-                    'Content-Type': 'application/json'
-                }
-            };
-
-            if (data) {
-                config.data = data;
-            }
-
-            const response = await axios(config);
-            return { success: true, data: response.data };
-        } catch (error) {
-            return {
-                success: false,
-                error: error.response?.data?.message || error.message
-            };
-        }
-    }
-
-    // ============ ACCOUNT METHODS ============
-    
-    async getAccounts() {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', '/api/accounts');
-        }
-        return await this.cloudRequest('GET', '/v1/accounts');
-    }
-
-    async getAccountInfo(accountId = null) {
-        const id = accountId || this.accountId;
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/account${id ? `/${id}` : ''}`);
-        }
-        return await this.cloudRequest('GET', `/v1/accounts/${id}`);
-    }
-
-    async getAccountBalance(accountId = null) {
-        const id = accountId || this.accountId;
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/account/${id}/balance`);
-        }
-        return await this.cloudRequest('GET', `/v1/accounts/${id}/balance`);
-    }
-
-    // ============ POSITION METHODS ============
-    
-    async getPositions(accountId = null) {
-        const id = accountId || this.accountId;
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/positions${id ? `?accountId=${id}` : ''}`);
-        }
-        return await this.cloudRequest('GET', `/v1/accounts/${id}/positions`);
-    }
-
-    async getPosition(accountId, instrument = null) {
-        if (this.mode === 'local') {
-            let url = `/api/position?accountId=${accountId}`;
-            if (instrument) url += `&instrument=${instrument}`;
-            return await this.localRequest('GET', url);
-        }
-        return await this.cloudRequest('GET', `/v1/accounts/${accountId}/positions?instrument=${instrument}`);
-    }
-
-    // ============ ORDER METHODS ============
-    
-    async getOrders(accountId = null, status = null) {
-        let endpoint = this.mode === 'local' ? '/api/orders' : '/v1/orders';
-        const params = [];
-        if (accountId) params.push(`accountId=${accountId}`);
-        if (status) params.push(`status=${status}`);
-        if (params.length) endpoint += `?${params.join('&')}`;
-        
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', endpoint);
-        }
-        return await this.cloudRequest('GET', endpoint);
-    }
-
-    async placeOrder({ accountId, instrument, quantity, orderType = 'Market', action = 'Buy', limitPrice = null, stopPrice = null }) {
-        const orderData = {
-            accountId: accountId || this.accountId,
-            instrument,
-            quantity,
-            orderType,
-            action
-        };
-
-        if (limitPrice) orderData.limitPrice = limitPrice;
-        if (stopPrice) orderData.stopPrice = stopPrice;
-
-        if (this.mode === 'local') {
-            return await this.localRequest('POST', '/api/order/place', orderData);
-        }
-        return await this.cloudRequest('POST', '/v1/orders', orderData);
-    }
-
-    async modifyOrder(orderId, { quantity, limitPrice, stopPrice }) {
-        const data = { orderId };
-        if (quantity) data.quantity = quantity;
-        if (limitPrice) data.limitPrice = limitPrice;
-        if (stopPrice) data.stopPrice = stopPrice;
-
-        if (this.mode === 'local') {
-            return await this.localRequest('POST', '/api/order/modify', data);
-        }
-        return await this.cloudRequest('PUT', '/v1/orders', data);
-    }
-
-    async cancelOrder(orderId) {
-        if (this.mode === 'local') {
-            return await this.localRequest('POST', '/api/order/cancel', { orderId });
-        }
-        return await this.cloudRequest('DELETE', `/v1/orders/${orderId}`);
-    }
-
-    async cancelAllOrders(accountId = null) {
-        const data = {};
-        if (accountId) data.accountId = accountId;
-
-        if (this.mode === 'local') {
-            return await this.localRequest('POST', '/api/order/cancelall', data);
-        }
-        return await this.cloudRequest('POST', '/v1/orders/cancelall', data);
-    }
-
-    // ============ INSTRUMENT METHODS ============
-    
-    async searchInstruments(query) {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/instruments/search?q=${encodeURIComponent(query)}`);
-        }
-        return await this.cloudRequest('GET', `/v1/instruments/search?q=${encodeURIComponent(query)}`);
-    }
-
-    async getInstrument(symbol) {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/instrument/${encodeURIComponent(symbol)}`);
-        }
-        return await this.cloudRequest('GET', `/v1/instruments/${encodeURIComponent(symbol)}`);
-    }
-
-    // ============ MARKET DATA METHODS ============
-    
-    async getQuote(symbol) {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/quote/${encodeURIComponent(symbol)}`);
-        }
-        return await this.cloudRequest('GET', `/v1/marketdata/${encodeURIComponent(symbol)}/quote`);
-    }
-
-    async getHistoricalBars(symbol, interval = '1', bars = 100) {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/bars/${encodeURIComponent(symbol)}?interval=${interval}&bars=${bars}`);
-        }
-        return await this.cloudRequest('GET', `/v1/marketdata/${encodeURIComponent(symbol)}/bars?interval=${interval}&bars=${bars}`);
-    }
-
-    async getMarketDepth(symbol) {
-        if (this.mode === 'local') {
-            return await this.localRequest('GET', `/api/depth/${encodeURIComponent(symbol)}`);
-        }
-        return await this.cloudRequest('GET', `/v1/marketdata/${encodeURIComponent(symbol)}/depth`);
-    }
-
-    // ============ NINJASCRIPT METHODS (Local Only) ============
-    
-    async executeNinjaScript(strategy, parameters = {}) {
-        if (this.mode !== 'local') {
-            return { success: false, error: 'NinjaScript execution only available in local mode' };
-        }
-        
-        return await this.localRequest('POST', '/api/ninjascript/execute', {
-            strategy,
-            parameters
-        });
-    }
-
-    async getIndicatorValues(symbol, indicatorName) {
-        if (this.mode !== 'local') {
-            return { success: false, error: 'Indicator values only available in local mode' };
-        }
-        
-        return await this.localRequest('GET', `/api/indicator/${encodeURIComponent(symbol)}/${encodeURIComponent(indicatorName)}`);
-    }
-
-    async getChartState() {
-        if (this.mode !== 'local') {
-            return { success: false, error: 'Chart state only available in local mode' };
-        }
-        
-        return await this.localRequest('GET', '/api/chart/state');
-    }
-
-    // ============ WEBSOCKET METHODS ============
-    
-    async connectWebSocket() {
-        return new Promise((resolve, reject) => {
-            const wsUrl = this.mode === 'local' 
-                ? this.localUrl.replace('http', 'ws') + '/ws'
-                : `${this.ecosystemUrl.replace('http', 'ws')}/v1/ws`;
-
-            this.ws = new WebSocket(wsUrl);
-
-            this.ws.on('open', () => {
-                console.log('✅ NinjaTrader WebSocket connected');
-                if (this.accessToken) {
-                    this.ws.send(JSON.stringify({ type: 'auth', token: this.accessToken }));
-                }
-            });
-
-            this.ws.on('message', (data) => {
-                const message = JSON.parse(data);
-                this.handleMessage(message);
-            });
-
-            this.ws.on('error', (error) => {
-                console.error('❌ WebSocket error:', error.message);
-                reject(error);
-            });
-
-            this.ws.on('close', () => {
-                console.log('⚠️ NinjaTrader WebSocket disconnected');
-                this.ws = null;
-            });
-
-            // Timeout for connection
-            setTimeout(() => {
-                if (this.ws?.readyState !== WebSocket.OPEN) {
-                    reject(new Error('WebSocket connection timeout'));
-                }
-            }, 5000);
-        });
-    }
-
-    handleMessage(message) {
-        if (message.type && this.messageHandlers.has(message.type)) {
-            this.messageHandlers.get(message.type).forEach(handler => handler(message.data));
-        }
-    }
-
-    onMessage(type, handler) {
-        if (!this.messageHandlers.has(type)) {
-            this.messageHandlers.set(type, []);
-        }
-        this.messageHandlers.get(type).push(handler);
-    }
-
-    subscribeToChannel(channel) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: 'subscribe', channel }));
-        }
-    }
-
-    disconnectWebSocket() {
-        if (this.ws) {
-            this.ws.close();
-            this.ws = null;
-        }
-    }
-
-    // ============ HEALTH CHECK ============
-    
-    async healthCheck() {
-        if (this.mode === 'local') {
-            const result = await this.localRequest('GET', '/api/health');
-            if (result.success) {
-                const accounts = await this.getAccounts();
-                return {
-                    success: true,
-                    connected: true,
-                    mode: 'local',
-                    accounts: accounts.data || [],
-                    accountCount: (accounts.data || []).length
-                };
-            }
-            return { success: false, connected: false, mode: 'local' };
-        }
-        
-        const auth = await this.authenticate();
-        if (auth.success) {
-            const accounts = await this.getAccounts();
-            return {
-                success: true,
-                connected: true,
-                mode: 'cloud',
-                accounts: accounts.data || []
-            };
-        }
-        return { success: false, connected: false };
-    }
+// ── HTTP helper ───────────────────────────────────────────────────────────────
+async function request(method, path, data = null) {
+  try {
+    const res = await axios({
+      method,
+      url: `${BASE_URL}${path}`,
+      data,
+      headers: { 'Content-Type': 'application/json' },
+      timeout: 10000,
+    });
+    return res.data;
+  } catch (err) {
+    const msg =
+      err.code === 'ECONNREFUSED'
+        ? 'NT8 not reachable — ensure NinjaTrader 8 is running with the NinjaTraderHttpServer AddOn active'
+        : err.response?.data?.error ?? err.message;
+    throw new Error(msg);
+  }
 }
 
-module.exports = NinjaTraderAPI;
+// ── Health ────────────────────────────────────────────────────────────────────
+export const healthCheck = () => request('GET', '/api/health');
+
+// ── Accounts ──────────────────────────────────────────────────────────────────
+export const getAccounts = () => request('GET', '/api/accounts');
+
+export async function getAccountBalance(accountId) {
+  let id = accountId;
+  if (!id) {
+    const accounts = await getAccounts();
+    id = Array.isArray(accounts) ? accounts[0]?.name : null;
+    if (!id) throw new Error('No accounts found in NinjaTrader');
+  }
+  return request('GET', `/api/account/${encodeURIComponent(id)}/balance`);
+}
+
+// ── Positions ─────────────────────────────────────────────────────────────────
+export function getPositions(accountId) {
+  const qs = accountId ? `?accountId=${encodeURIComponent(accountId)}` : '';
+  return request('GET', `/api/positions${qs}`);
+}
+
+export function getPosition(accountId, instrument) {
+  const params = new URLSearchParams();
+  if (accountId) params.set('accountId', accountId);
+  if (instrument) params.set('instrument', instrument);
+  return request('GET', `/api/position?${params}`);
+}
+
+// ── Orders ────────────────────────────────────────────────────────────────────
+export function getOrders(accountId, status) {
+  const params = new URLSearchParams();
+  if (accountId) params.set('accountId', accountId);
+  if (status) params.set('status', status);
+  const qs = params.toString();
+  return request('GET', `/api/orders${qs ? `?${qs}` : ''}`);
+}
+
+export const placeOrder      = (d) => request('POST', '/api/order/place', d);
+export const modifyOrder     = (d) => request('POST', '/api/order/modify', d);
+export const cancelOrder     = (d) => request('POST', '/api/order/cancel', d);
+export const cancelAllOrders = (d) => request('POST', '/api/order/cancelall', d);
+
+// ── Market data ───────────────────────────────────────────────────────────────
+export const getQuote = (sym) =>
+  request('GET', `/api/quote/${encodeURIComponent(sym)}`);
+
+export const getHistoricalBars = (sym, interval = '1', bars = 100) =>
+  request('GET', `/api/bars/${encodeURIComponent(sym)}?interval=${interval}&bars=${bars}`);
+
+export const getMarketDepth = (sym) =>
+  request('GET', `/api/depth/${encodeURIComponent(sym)}`);
+
+export const searchInstruments = (q) =>
+  request('GET', `/api/instruments/search?q=${encodeURIComponent(q)}`);
+
+// ── NinjaScript ───────────────────────────────────────────────────────────────
+export const getIndicatorValues = (sym, name) =>
+  request('GET', `/api/indicator/${encodeURIComponent(sym)}/${encodeURIComponent(name)}`);
+
+export const getChartState = () => request('GET', '/api/chart/state');
+
+// ── CSV readers (added in Task 3) ─────────────────────────────────────────────
+// readMarkovCsv, readBacktestCsv, getDailySnapshot
