@@ -4,6 +4,10 @@ MCP server that gives Claude Code native tools to interact with NinjaTrader 8.
 Wraps the `NinjaTraderHttpServer.cs` AddOn running inside NT8 at `localhost:7890`,
 plus reads local CSV files for Markov regime and backtest PnL data.
 
+Originally forked from [ozmnf4/ninjatrader-mcp](https://github.com/ozmnf4/ninjatrader-mcp),
+extended with NinjaScript deploy/compile automation and Strategy Analyzer control
+(backtest, optimizer, walk-forward, multi-objective). Licensed under [MIT](LICENSE).
+
 ## Prerequisites
 
 - Node.js 18+
@@ -49,7 +53,7 @@ Claude Code will auto-start the MCP server on next launch. Verify with:
 Use nt_health_check to verify NinjaTrader is connected
 ```
 
-## Available Tools (19)
+## Available Tools (32)
 
 ### Health
 - `nt_health_check` — verify NT8 is running
@@ -79,6 +83,31 @@ Use nt_health_check to verify NinjaTrader is connected
 - `nt_indicator_values` — read indicator from chart
 - `nt_chart_state` — list open chart windows
 
+### NinjaScript Deploy / Compile
+- `nt_strategy_deploy` — all-in-one: copy a `.cs` file to the NT8 Strategies folder, compile with
+  NT8's internal compiler, and return any compile errors. Use this first for any new/updated strategy.
+- `nt_strategy_copy` — copy a single `.cs` file without triggering a compile (batch multiple files
+  before one compile pass)
+- `nt_compile` — trigger NT8 compilation and wait for it to finish (legacy; prefer `nt_compile_internal`)
+- `nt_compile_internal` — preferred compile tool; drives NT8's NinjaScript Editor (F5) directly
+- `nt_compile_errors` — read compile errors from NT8's `error.csv` after a failed compile
+
+### Strategy Analyzer — Backtest
+- `nt_backtest_run` — run a backtest; front-month contract is auto-resolved from the strategy name
+  unless `pinContract` is set
+- `nt_backtest_status` — poll whether a backtest is currently running
+- `nt_backtest_get_params` — read current strategy parameter values from the Strategy Analyzer
+
+### Strategy Analyzer — Optimizer / Walk-Forward / Multi-Objective
+- `nt_optimizer_run` — configure and run a parameter-sweep optimization
+- `nt_optimizer_results` — read optimization results from the results DataGrid
+- `nt_optimizer_inspect` — read-only diagnostic of Strategy Analyzer optimization state (tab
+  properties, BacktestType enum values, commission templates, ICommand/button states) — no Run click
+- `nt_walk_forward_run` — run day-based Walk Forward Optimization (`optimizationDays`/`testDays`),
+  including native Anchored WFO (`anchored: true`)
+- `nt_walk_forward_results` — read per-period IS/OOS walk-forward results
+- `nt_multi_objective_run` — run Multi-Objective Optimization (Pareto front, read via `nt_optimizer_results`)
+
 ### Trading-Specific (read local files, NT8 not required)
 - `nt_markov_regime` — latest Bull/Bear/Sideways regime from CSV
 - `nt_backtest_pnl` — last N trades + summary from strategy CSV log
@@ -98,13 +127,34 @@ Use nt_markov_regime with instrument MES to check the regime
 Use nt_backtest_pnl with filename "ATRTrendRSIConfluence_MNQ_MayOptimized.csv" and lastN 10
 ```
 
+```
+Use nt_strategy_deploy with filename "PA_BullPin_MNQ_10M.cs" to copy and compile it in NT8
+```
+
+```
+Use nt_backtest_run with strategy "DualTrend_MNQ_10M", interval "10", from "2026-04-01", to "2026-07-01"
+```
+
+```
+Use nt_walk_forward_run with strategy "DualTrend_MNQ_10M", optimizationDays 60, testDays 20, anchored true
+```
+
 ## Architecture
 
 ```
 Claude Code  <-stdio->  src/server.js (MCP SDK)
                             | HTTP
-                        src/api.js
+                        src/api.js  ──  src/instrument.js (front-month resolution)
                             |
               NinjaTraderHttpServer.cs @ localhost:7890  (NT8 AddOn)
               /mnt/c/Claude_Trader/ninja-trade/*.csv     (local files)
+
+  nt_compile_internal / nt_strategy_deploy drive the NinjaScript Editor and
+  Strategy Analyzer UI directly via WPF automation (F5 compile, Run click,
+  DataGrid reflection for optimizer/WFO results) — not exposed by the HTTP AddOn.
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Originally forked from
+[ozmnf4/ninjatrader-mcp](https://github.com/ozmnf4/ninjatrader-mcp).
