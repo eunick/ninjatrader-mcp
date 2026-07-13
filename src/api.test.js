@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, rmSync } from 'fs';
 import { join } from 'path';
 import { readMarkovCsv, readBacktestCsv } from './api.js';
+import { currentFrontMonth, normalizeInstrument } from './instrument.js';
 
 const TMP = '/tmp/nt-mcp-test';
 mkdirSync(TMP, { recursive: true });
@@ -88,6 +89,69 @@ test('readBacktestCsv: no PnL column → netPnl is null', () => {
   const result = readBacktestCsv('no_pnl.csv', 20, TMP);
   assert.equal(result.summary.netPnl, null);
   assert.equal(result.summary.winRate, null);
+});
+
+test('readBacktestCsv: PARAMS row is excluded from trades and summary, returned as params', () => {
+  writeFileSync(
+    join(TMP, 'with_params.csv'),
+    [
+      'Type,Date,Time,Direction,Entry,Exit,PnL,ExitReason',
+      'PARAMS,Spike=80 Trail=120,2026-07-05 00:43,,,,,',
+      'TRADE,2026-06-15,09:36,LONG,30632.25,30776.00,145.60,EClose',
+      'TRADE,2026-06-16,09:48,LONG,30829.50,30805.25,-134.90,Stop loss',
+    ].join('\n'),
+  );
+  const result = readBacktestCsv('with_params.csv', 20, TMP);
+  assert.equal(result.summary.total, 2);          // not 3 — PARAMS row excluded
+  assert.equal(result.trades.length, 2);
+  assert.equal(result.summary.wins, 1);
+  assert.equal(result.summary.losses, 1);
+  assert.equal(result.summary.netPnl, 10.7);
+  assert.equal(result.params, 'Spike=80 Trail=120');
+});
+
+// ── currentFrontMonth / normalizeInstrument ───────────────────────────────────
+
+test('currentFrontMonth: rolls JUN→SEP on 2026-06-12 (7 days before 3rd-Friday expiry)', () => {
+  assert.equal(currentFrontMonth(new Date('2026-06-11T12:00:00')), 'JUN26');
+  assert.equal(currentFrontMonth(new Date('2026-06-12T12:00:00')), 'SEP26');
+  assert.equal(currentFrontMonth(new Date('2026-07-05T12:00:00')), 'SEP26');
+  assert.equal(currentFrontMonth(new Date('2026-12-20T12:00:00')), 'MAR27');
+});
+
+const NOW = new Date('2026-07-05T12:00:00'); // front month = SEP26
+
+test('normalizeInstrument: derives root + front month from strategy name', () => {
+  const r = normalizeInstrument({ strategy: 'OpenSpike_Rev_MNQ_1Min' }, NOW);
+  assert.equal(r.instrument, 'MNQ SEP26');
+});
+
+test('normalizeInstrument: bare root gets front month appended', () => {
+  assert.equal(normalizeInstrument({ instrument: 'mnq' }, NOW).instrument, 'MNQ SEP26');
+  assert.equal(normalizeInstrument({ instrument: 'MES' }, NOW).instrument, 'MES SEP26');
+});
+
+test('normalizeInstrument: NT8 numeric style is converted', () => {
+  assert.equal(normalizeInstrument({ instrument: 'MNQ 09-26' }, NOW).instrument, 'MNQ SEP26');
+});
+
+test('normalizeInstrument: expired contract auto-rolls to front month', () => {
+  assert.equal(normalizeInstrument({ instrument: 'MNQ JUN26' }, NOW).instrument, 'MNQ SEP26');
+});
+
+test('normalizeInstrument: pinContract=true keeps an expired contract', () => {
+  const r = normalizeInstrument({ instrument: 'MNQ JUN26', pinContract: true }, NOW);
+  assert.equal(r.instrument, 'MNQ JUN26');
+  assert.ok(!('pinContract' in r)); // consumed, not forwarded to NT8
+});
+
+test('normalizeInstrument: current and future contracts pass through', () => {
+  assert.equal(normalizeInstrument({ instrument: 'MNQ SEP26' }, NOW).instrument, 'MNQ SEP26');
+  assert.equal(normalizeInstrument({ instrument: 'MNQ DEC26' }, NOW).instrument, 'MNQ DEC26');
+});
+
+test('normalizeInstrument: underivable strategy name throws a clear error', () => {
+  assert.throws(() => normalizeInstrument({ strategy: 'SomeStrategy' }, NOW), /_MNQ_ or _MES_/);
 });
 
 // Cleanup

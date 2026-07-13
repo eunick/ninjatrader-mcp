@@ -1,20 +1,30 @@
 import axios from 'axios';
-import { readFileSync, existsSync } from 'fs';
-import { join } from 'path';
-import 'dotenv/config';
+import { readFileSync, existsSync, copyFileSync } from 'fs';
+import { join, basename, dirname } from 'path';
+import { fileURLToPath } from 'url';
+import { config as dotenvConfig } from 'dotenv';
+
+// Load .env from the directory of this script, regardless of process.cwd()
+dotenvConfig({ path: join(dirname(fileURLToPath(import.meta.url)), '..', '.env') });
 
 const BASE_URL = process.env.NINJATRADER_LOCAL_URL || 'http://localhost:7890';
 export const CSV_DIR = process.env.BACKTEST_CSV_DIR || '/mnt/c/Claude_Trader/ninja-trade';
 
+// ── NinjaScript deploy paths ──────────────────────────────────────────────────
+const NINJASCRIPTS_SRC = process.env.NINJASCRIPTS_SRC ||
+  '/home/eunick/ninja/ninja-scripts/ninjascripts';
+const NT8_STRATEGIES_DIR = process.env.NT8_STRATEGIES_DIR ||
+  '/mnt/c/Users/dcalu/OneDrive/Documents/NinjaTrader 8/bin/Custom/Strategies';
+
 // ── HTTP helper ───────────────────────────────────────────────────────────────
-async function request(method, path, data = null) {
+async function request(method, path, data = null, timeoutMs = 10000) {
   try {
     const res = await axios({
       method,
       url: `${BASE_URL}${path}`,
       data,
       headers: { 'Content-Type': 'application/json' },
-      timeout: 10000,
+      timeout: timeoutMs,
     });
     return res.data;
   } catch (err) {
@@ -33,13 +43,10 @@ export const healthCheck = () => request('GET', '/api/health');
 export const getAccounts = () => request('GET', '/api/accounts');
 
 export async function getAccountBalance(accountId) {
-  let id = accountId;
-  if (!id) {
-    const accounts = await getAccounts();
-    id = Array.isArray(accounts) ? accounts[0]?.name : null;
-    if (!id) throw new Error('No accounts found in NinjaTrader');
+  if (!accountId) {
+    return request('GET', '/api/accounts/balances');
   }
-  return request('GET', `/api/account/${encodeURIComponent(id)}/balance`);
+  return request('GET', `/api/account/${encodeURIComponent(accountId)}/balance`);
 }
 
 // ── Positions ─────────────────────────────────────────────────────────────────
@@ -88,6 +95,116 @@ export const getIndicatorValues = (sym, name) =>
 
 export const getChartState = () => request('GET', '/api/chart/state');
 
+// ── NinjaScript deploy ────────────────────────────────────────────────────────
+
+/**
+ * Copy a .cs file from the ninjascripts source dir to NT8 Strategies folder.
+ * Both paths are accessible from WSL2 via the /mnt/c/ filesystem.
+ */
+export function copyStrategy(filename, srcDir = NINJASCRIPTS_SRC, destDir = NT8_STRATEGIES_DIR) {
+  const name = basename(filename); // strip any directory prefix
+  const src  = join(srcDir, name);
+  const dest = join(destDir, name);
+  if (!existsSync(src)) throw new Error(`Source file not found: ${src}`);
+  copyFileSync(src, dest);
+  return { success: true, filename: name, src, dest };
+}
+
+/**
+ * Trigger NT8 NinjaScript compilation via the AddOn HTTP server.
+ * NT8 compiles asynchronously — waitSeconds gives it time to finish.
+ */
+export const compileNinjaScript = (waitSeconds = 8) =>
+  request('POST', '/api/ninjascript/compile', { waitSeconds }, (waitSeconds + 15) * 1000);
+
+/**
+ * Trigger NT8's built-in NinjaScript compiler via the NinjaScript Editor window (F5).
+ * Auto-opens the editor if not already open. Detects completion via error.csv / DLL timestamp.
+ */
+export const compileNinjaScriptInternal = (waitSeconds = 90) =>
+  request('POST', '/api/ninjascript/compile_internal', { waitSeconds }, (waitSeconds + 20) * 1000);
+
+/**
+ * Read compile errors from the NT8 error.csv written after a failed compile.
+ * @param {string} [path] - override error.csv path (optional)
+ */
+export function getCompileErrors(path) {
+  const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+  return request('GET', `/api/ninjascript/errors${qs}`);
+}
+
+/**
+ * Open NT8 Strategy Analyzer, set strategy/instrument/dates, and auto-click Run.
+ * Returns { opened, paramsSet, runClicked, vmProperties, config, next }
+ * - runClicked=true means the backtest was started automatically.
+ * - vmProperties lists the SA ViewModel fields (for debugging if runClicked=false).
+ */
+// 30s client timeout — the first run after the SA opens can exceed the default 10s,
+// and a client-side timeout makes callers wrongly conclude the run failed.
+export const runBacktest = (args) => request('POST', '/api/backtest/run', { ...args, timeout: 15000 }, 30000);
+
+/**
+ * Poll whether a backtest is currently running in the Strategy Analyzer.
+ * Returns { running, strategy, elapsedSeconds, startedUtc }
+ */
+export const getBacktestStatus = () => request('GET', '/api/backtest/status');
+
+/**
+ * Read all [NinjaScriptProperty] values from the SA's current strategy template.
+ * Call before nt_backtest_run to discover exact property names and current values.
+ * Returns { strategy, paramCount, params: { name: { type, value } } }
+ */
+export const getBacktestParams = () => request('GET', '/api/backtest/params');
+
+/**
+ * Open the SA Optimization tab, set params, and auto-click Optimize.
+ * args: { strategy, instrument, interval, from, to, method }
+ * method: "Exhaustive" (default) | "Genetic"
+ * Returns { opened, optimizeTabFound, paramsSet, runClicked, vmProperties, config, next }
+ */
+export const runOptimizer = (args) => request('POST', '/api/optimizer/run', args, 30000);
+
+/**
+ * Read optimizer results from the SA results DataGrid via WPF visual-tree reflection.
+ * Call after runOptimizer completes (poll until optimizerRunning=false).
+ * Returns { count, optimizerRunning, results: [ { param1, param2, ..., NetProfit, ... } ] }
+ */
+export const getOptimizerResults = () => request('GET', '/api/optimizer/results');
+
+/**
+ * Open the SA Walk Forward Optimization tab, set strategy/instrument/dates/WF params, click Run.
+ * args: { strategy, instrument, interval, from, to, method, inSamplePct, periods }
+ * inSamplePct: % of data used for in-sample (default 70)
+ * periods: number of walk-forward segments (default 4)
+ */
+export const runWalkForward = (args) => request('POST', '/api/optimizer/walk_forward', args, 20000);
+
+/**
+ * Read Walk Forward results from the SA DataGrid.
+ * Looks for IS/OOS/period columns first; falls back to profit/trade columns.
+ */
+export const getWalkForwardResults = () => request('GET', '/api/optimizer/walk_forward_results');
+
+/**
+ * Read-only diagnostic dump of the SA optimization state — tab properties,
+ * BacktestType modes, commission templates, StrategyTemplate WFO/commission props.
+ * @param {string} [backtestType] - optionally switch SA mode first (e.g. "WalkForward")
+ */
+export const inspectOptimizer = (backtestType) =>
+  request(
+    'GET',
+    `/api/optimizer/inspect${backtestType ? `?backtestType=${encodeURIComponent(backtestType)}` : ''}`,
+    null,
+    20000,
+  );
+
+/**
+ * Open the SA Multi-Objective Optimization tab, set strategy/instrument/dates, click Optimize.
+ * args: { strategy, instrument, interval, from, to, method }
+ * Fitness criteria are configured in the SA UI before calling this.
+ */
+export const runMultiObjective = (args) => request('POST', '/api/optimizer/multi_objective', args, 20000);
+
 // ── CSV readers ───────────────────────────────────────────────────────────────
 
 /**
@@ -134,13 +251,18 @@ export function readBacktestCsv(filename, lastN = 20, csvDir = CSV_DIR) {
     if (lines.length < 2) return { trades: [], summary: null, note: 'CSV has no data rows' };
 
     const headers = lines[0].split(',').map((h) => h.trim());
-    const rows = lines.slice(1).map((l) => {
+    const allRows = lines.slice(1).map((l) => {
       const vals = l.split(',').map((v) => v.trim());
       return Object.fromEntries(headers.map((h, i) => [h, vals[i] ?? '']));
     });
 
+    // Strategy CSVs start with a PARAMS metadata row — only Type=TRADE rows are trades.
+    const hasType = headers.includes('Type');
+    const rows = hasType ? allRows.filter((r) => r.Type === 'TRADE') : allRows;
+    const paramsRow = hasType ? allRows.find((r) => r.Type === 'PARAMS') ?? null : null;
+
     // Summary — find PnL column by common name patterns
-    const pnlKey = headers.find((h) => /^(pnl|profit|net|NetPnL|PnL)$/i.test(h));
+    const pnlKey = headers.find((h) => /^(pnl|profit|net|NetPnL|PnL|PnL_Currency)$/i.test(h));
     let netPnl = null;
     let wins = 0;
     let losses = 0;
@@ -160,6 +282,8 @@ export function readBacktestCsv(filename, lastN = 20, csvDir = CSV_DIR) {
         losses,
         winRate: wins + losses > 0 ? +((wins / (wins + losses)) * 100).toFixed(1) : null,
       },
+      // PARAMS snapshot — the parameter values that produced these results (2nd CSV column)
+      params: paramsRow ? paramsRow[headers[1]] ?? null : null,
     };
   } catch (err) {
     return { trades: [], summary: null, note: err.message };

@@ -5,10 +5,11 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import * as api from './api.js';
+import { normalizeInstrument } from './instrument.js';
 
 // ── MCP Server ────────────────────────────────────────────────────────────────
 const server = new Server(
-  { name: 'ninjatrader-mcp', version: '2.0.0' },
+  { name: 'ninjatrader-mcp', version: '2.3.0' },
   { capabilities: { tools: {} } },
 );
 
@@ -57,6 +58,30 @@ async function dispatch(name, a) {
     // NinjaScript
     case 'nt_indicator_values':  return api.getIndicatorValues(a.symbol, a.indicatorName);
     case 'nt_chart_state':       return api.getChartState();
+
+    // NinjaScript deploy / compile
+    case 'nt_strategy_copy':     return api.copyStrategy(a.filename, a.srcDir, a.destDir);
+    case 'nt_compile':           return api.compileNinjaScript(a.waitSeconds ?? 30);
+    case 'nt_compile_errors':    return api.getCompileErrors(a.path);
+    case 'nt_compile_internal': return api.compileNinjaScriptInternal(a.waitSeconds ?? 90);
+    case 'nt_backtest_run':        return api.runBacktest(normalizeInstrument(a));
+    case 'nt_backtest_status':     return api.getBacktestStatus();
+    case 'nt_backtest_get_params': return api.getBacktestParams();
+    case 'nt_optimizer_run':          return api.runOptimizer(normalizeInstrument(a));
+    case 'nt_optimizer_results':      return api.getOptimizerResults();
+    case 'nt_optimizer_inspect':      return api.inspectOptimizer(a.backtestType);
+    case 'nt_walk_forward_run':       return api.runWalkForward(normalizeInstrument(a));
+    case 'nt_walk_forward_results':   return api.getWalkForwardResults();
+    case 'nt_multi_objective_run':    return api.runMultiObjective(normalizeInstrument(a));
+    case 'nt_strategy_deploy': {
+      // All-in-one: copy → compile (NT8 internal compiler — reliable) → check errors
+      const copy = api.copyStrategy(a.filename, a.srcDir, a.destDir);
+      let compile = await api.compileNinjaScriptInternal(a.waitSeconds ?? 90);
+      if (!compile.triggered) // editor may need a second attempt to open
+        compile = await api.compileNinjaScriptInternal(a.waitSeconds ?? 90);
+      const errors = compile.hasErrors ? await api.getCompileErrors(compile.errorCsvPath) : null;
+      return { copy, compile, errors };
+    }
 
     // Trading-specific (new)
     case 'nt_markov_regime':     return api.readMarkovCsv(a.instrument ?? 'MNQ');
@@ -204,7 +229,7 @@ const TOOLS = [
       type: 'object',
       required: ['symbol'],
       properties: {
-        symbol:   { type: 'string', description: 'e.g. "MNQ", "MES"' },
+        symbol:   { type: 'string', description: 'Full contract name e.g. "MNQ 09-26", "MES 09-26". Use nt_search_instruments to find the exact name.' },
         interval: { type: 'string', default: '1', description: 'Bar interval: 1, 5, 10, 15, 30, 60, D' },
         bars:     { type: 'number', default: 100, description: 'Number of bars to return (max 500)' },
       },
@@ -229,6 +254,310 @@ const TOOLS = [
       required: ['query'],
       properties: {
         query: { type: 'string', description: 'Partial name or symbol, e.g. "MNQ", "micro", "ES"' },
+      },
+    },
+  },
+
+  // ── NinjaScript deploy / compile ──
+  {
+    name: 'nt_strategy_deploy',
+    description:
+      'All-in-one: copy a .cs strategy file from the ninjascripts source dir to the NT8 Strategies ' +
+      'folder, compile it with NT8\'s internal compiler, and return any compile errors. ' +
+      'USE THIS FIRST for any new or updated strategy — a strategy must compile cleanly before ' +
+      'nt_backtest_run can load it. SUCCESS = compile.success:true and errors:null. ' +
+      'NOTE: a successful compile restarts the NT8 HTTP AddOn — if the NEXT tool call times out, retry it.',
+    inputSchema: {
+      type: 'object',
+      required: ['filename'],
+      properties: {
+        filename:   { type: 'string', description: 'e.g. "PA_BullPin_MNQ_10M.cs"' },
+        waitSeconds:{ type: 'number', default: 90,
+                      description: 'Seconds to wait for NT8 compile to finish (default 90)' },
+        srcDir:     { type: 'string', description: 'Override source dir (optional)' },
+        destDir:    { type: 'string', description: 'Override NT8 Strategies dir (optional)' },
+      },
+    },
+  },
+  {
+    name: 'nt_strategy_copy',
+    description:
+      'Copy a single .cs strategy file from the ninjascripts source dir to the NT8 Strategies folder ' +
+      'without triggering compilation. Useful if you want to copy multiple files before a single compile.',
+    inputSchema: {
+      type: 'object',
+      required: ['filename'],
+      properties: {
+        filename: { type: 'string', description: 'e.g. "PA_BullPin_MNQ_10M.cs"' },
+        srcDir:   { type: 'string', description: 'Override source dir (optional)' },
+        destDir:  { type: 'string', description: 'Override NT8 Strategies dir (optional)' },
+      },
+    },
+  },
+  {
+    name: 'nt_compile',
+    description:
+      'Trigger NT8 NinjaScript compilation and wait for it to finish. ' +
+      'WARNING: can return triggered:true WITHOUT actually rebuilding (success:false is the tell) — ' +
+      'prefer nt_compile_internal after changing any .cs file, and treat only success:true as compiled. ' +
+      'Returns hasErrors=true if NT8 wrote an error.csv. ' +
+      'Follow with nt_compile_errors to get the full error list.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        waitSeconds: { type: 'number', default: 30,
+                       description: 'Seconds to wait for compile to finish (default 30, max 60)' },
+      },
+    },
+  },
+  {
+    name: 'nt_compile_internal',
+    description:
+      "PREFERRED compile tool — use after deploying or changing any .cs strategy file, and BEFORE " +
+      'running a backtest on it (an uncompiled strategy makes the Strategy Analyzer silently keep ' +
+      'the previous strategy loaded). ' +
+      "Triggers NT8's built-in NinjaScript compiler by finding (or auto-opening) the " +
+      'NinjaScript Editor window and sending F5. ' +
+      'SUCCESS = success:true AND hasErrors:false. ' +
+      'RECOVERY: if it errors with "No open method found", call it again — the second attempt ' +
+      'usually succeeds. NOTE: a successful compile restarts the NT8 HTTP AddOn, so the NEXT tool ' +
+      'call may time out once — just retry that call. ' +
+      'Returns hasErrors=true if compile failed. Follow with nt_compile_errors for details.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        waitSeconds: { type: 'number', default: 90,
+                       description: 'Seconds to wait for NT8 compile to finish (default 90, max 120)' },
+      },
+    },
+  },
+  {
+    name: 'nt_compile_errors',
+    description:
+      'Read compile errors from NT8\'s error.csv after a failed compile. ' +
+      'Returns clean=true if no error file exists (compile succeeded).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string',
+                description: 'Override error.csv path (optional — auto-detected from NT8 Documents folder)' },
+      },
+    },
+  },
+  {
+    name: 'nt_backtest_run',
+    description:
+      'Run a backtest in the NT8 Strategy Analyzer. Simplest call: ' +
+      '{ "strategy": "MyStrat_MNQ_10M", "interval": "10", "from": "2026-04-01", "to": "2026-07-01" }. ' +
+      'Do NOT pass instrument — the current front-month contract (e.g. "MNQ SEP26") is chosen ' +
+      'automatically from the strategy name. Stale contracts are auto-rolled to the front month. ' +
+      'SUCCESS = runStarted:true in the response. Then: (1) poll nt_backtest_status until running:false, ' +
+      '(2) read results with nt_backtest_pnl using filename "<StrategyClassName>.csv". ' +
+      'RECOVERY STEPS, in order: ' +
+      '(a) runStarted:false → call this tool once more with the same arguments (the first call after ' +
+      'the Strategy Analyzer opens often fails to click Run). ' +
+      '(b) still failing → call nt_backtest_get_params; if it returns a DIFFERENT strategy name than ' +
+      'requested, the strategy is not compiled in NT8 — run nt_compile_internal, then retry this tool. ' +
+      '(c) the call timed out → the run may still have started; check nt_backtest_status, then retry. ' +
+      'Optional "params" overrides strategy property values (names must match nt_backtest_get_params ' +
+      'output). Commission is always included; BacktestType is always forced to Backtest.',
+    inputSchema: {
+      type: 'object',
+      required: ['strategy'],
+      properties: {
+        strategy:   { type: 'string', description: 'Strategy class name, e.g. "DualTrend_MNQ_10M"' },
+        instrument: { type: 'string', description: 'LEAVE EMPTY (recommended) — the current front-month contract is selected automatically, e.g. "MNQ SEP26". Accepts "MNQ", "MNQ 09-26", or "MNQ SEP26"; expired contracts are auto-rolled to the front month unless pinContract=true.' },
+        pinContract: { type: 'boolean', default: false, description: 'Set true ONLY to backtest an older expired contract for a historical window (e.g. "MNQ JUN26" for March–June data). Default false = always use the latest front-month contract.' },
+        interval:   { type: 'string', default: '10', description: 'Bar interval in minutes — must match the strategy timeframe suffix (10M → "10", 5Min → "5", 1Min → "1")' },
+        from:       { type: 'string', description: 'Start date YYYY-MM-DD' },
+        to:         { type: 'string', description: 'End date YYYY-MM-DD' },
+        commissionTemplate: { type: 'string',
+                      description: 'Commission template name. Empty → first template in the SA dropdown.' },
+        params: {
+          type: 'object',
+          description:
+            'Strategy property values to set before running. Each key is the exact NinjaScript ' +
+            'property name (use nt_backtest_get_params to find names); each value is a number, ' +
+            'boolean, or string. ' +
+            'Example: { "EmaPeriod": 48, "RsiPeriod": 23, "EnableShorts": false, "AtrSlMult": 3.5 }',
+          additionalProperties: true,
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_backtest_status',
+    description:
+      'Poll whether a backtest is currently running in the NT8 Strategy Analyzer. ' +
+      'Returns { running, strategy, elapsedSeconds, startedUtc }. ' +
+      'When running=false, the backtest is complete — read results with nt_backtest_pnl.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'nt_backtest_get_params',
+    description:
+      'Read all current strategy parameter values from the NT8 Strategy Analyzer. ' +
+      'Only returns [NinjaScriptProperty]-tagged properties — the same ones visible in the SA properties panel. ' +
+      'Call this before nt_backtest_run to see exact property names and current values. ' +
+      'Returns { strategy, paramCount, params: { propertyName: { type, value } }, error }. ' +
+      'Requires the SA to be open with a strategy loaded.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'nt_optimizer_run',
+    description:
+      'Open the NT8 Strategy Analyzer Optimization tab, set strategy/instrument/dates and optimization ' +
+      'method, then auto-click the Optimize button. ' +
+      'Returns { opened, optimizeTabFound, paramsSet, runClicked, vmProperties, next }. ' +
+      'IncludeCommission is always enabled; commissionTemplate empty → first template in the SA dropdown. ' +
+      'Check runStarted (NOT runClicked) in the response: runStarted=true means the optimization is ' +
+      'verifiably running (runEvidence shows the signal). runStarted=false means config was applied but ' +
+      'the run must be started manually in NT8. ' +
+      'When done, read results with nt_optimizer_results.',
+    inputSchema: {
+      type: 'object',
+      required: ['strategy'],
+      properties: {
+        strategy:   { type: 'string', description: 'Strategy class name, e.g. "DualTrend_MNQ_10M"' },
+        instrument: { type: 'string', description: 'LEAVE EMPTY (recommended) — the current front-month contract is selected automatically, e.g. "MNQ SEP26". Expired contracts are auto-rolled to the front month unless pinContract=true.' },
+        pinContract: { type: 'boolean', default: false, description: 'Set true ONLY to run on an older expired contract for a historical window.' },
+        interval:   { type: 'string', default: '10', description: 'Bar interval in minutes' },
+        from:       { type: 'string', description: 'Start date YYYY-MM-DD' },
+        to:         { type: 'string', description: 'End date YYYY-MM-DD' },
+        method:     { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive',
+                      description: 'Optimization method: Exhaustive (tries every combination) or Genetic (faster heuristic)' },
+        commissionTemplate: { type: 'string',
+                      description: 'Commission template name. Empty → first template in the SA dropdown (returned in config.commissionTemplate for verification).' },
+        params:     {
+          type: 'object',
+          description: 'Optimization parameter ranges. Each key is the exact NinjaScript property name. ' +
+            'If min==max the value is locked (not swept). ' +
+            'Example: { "SmaPeriod": {"min":20,"max":100,"step":10}, "EnableShorts": {"min":0,"max":0,"step":1} }',
+          additionalProperties: {
+            type: 'object',
+            properties: {
+              min:  { type: 'number' },
+              max:  { type: 'number' },
+              step: { type: 'number' },
+            },
+            required: ['min', 'max', 'step'],
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_optimizer_results',
+    description:
+      'Read optimization results from the NT8 Strategy Analyzer results DataGrid via WPF visual-tree reflection. ' +
+      'Call after nt_optimizer_run completes. ' +
+      'Returns { count, optimizerRunning, results: [ { param1, param2, NetProfit, ProfitFactor, ... } ] }. ' +
+      'If optimizerRunning=true the optimizer is still running — call again after waiting.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+
+  {
+    name: 'nt_walk_forward_run',
+    description:
+      'Open the NT8 Strategy Analyzer Walk Forward Optimization tab, set strategy/instrument/dates and WF params, ' +
+      'then auto-click Run. ' +
+      'NT8 walk forward is DAY-based: optimizationDays sets the in-sample window (template OptimizationPeriod), ' +
+      'testDays sets the out-of-sample window (template TestPeriod) — confirm via the WFDAYS marker in vmProperties. ' +
+      'Set anchored=true for Anchored WFO (native BacktestType=WalkForwardAnchored — the in-sample start date ' +
+      'stays fixed at "from" while the out-of-sample window rolls forward). ' +
+      'inSamplePct/periods are legacy no-ops on stock NT8 — prefer optimizationDays/testDays. ' +
+      'Accepts the same "params" optimization ranges as nt_optimizer_run. ' +
+      'IncludeCommission is always enabled; commissionTemplate empty → first template in the SA dropdown. ' +
+      'Check runStarted (NOT runClicked): runStarted=false means config was applied but the run must be ' +
+      'started manually in NT8. ' +
+      'When done, read results with nt_walk_forward_results.',
+    inputSchema: {
+      type: 'object',
+      required: ['strategy'],
+      properties: {
+        strategy:    { type: 'string', description: 'Strategy class name, e.g. "DualTrend_MNQ_10M"' },
+        instrument:  { type: 'string', description: 'LEAVE EMPTY (recommended) — the current front-month contract is selected automatically, e.g. "MNQ SEP26". Expired contracts are auto-rolled to the front month unless pinContract=true.' },
+        pinContract: { type: 'boolean', default: false, description: 'Set true ONLY to run on an older expired contract for a historical window.' },
+        interval:    { type: 'string', default: '10', description: 'Bar interval in minutes' },
+        from:        { type: 'string', description: 'Start date YYYY-MM-DD' },
+        to:          { type: 'string', description: 'End date YYYY-MM-DD' },
+        method:      { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive' },
+        anchored:    { type: 'boolean', default: false, description: 'true → Anchored WFO (BacktestType=WalkForwardAnchored): in-sample start fixed at "from", OOS rolls forward' },
+        optimizationDays: { type: 'number', description: 'In-sample window in days (template OptimizationPeriod)' },
+        testDays:    { type: 'number', description: 'Out-of-sample window in days (template TestPeriod)' },
+        inSamplePct: { type: 'number', description: 'Legacy — no-op on stock NT8; use optimizationDays/testDays' },
+        periods:     { type: 'number', description: 'Legacy — no-op on stock NT8; use optimizationDays/testDays' },
+        commissionTemplate: { type: 'string',
+                      description: 'Commission template name. Empty → first template in the SA dropdown (returned in config.commissionTemplate).' },
+        params: {
+          type: 'object',
+          description: 'Optimization parameter ranges, same shape as nt_optimizer_run. ' +
+            'If min==max the value is locked (not swept). ' +
+            'Example: { "SmaPeriod": {"min":20,"max":100,"step":10} }',
+          additionalProperties: {
+            type: 'object',
+            properties: {
+              min:  { type: 'number' },
+              max:  { type: 'number' },
+              step: { type: 'number' },
+            },
+            required: ['min', 'max', 'step'],
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_optimizer_inspect',
+    description:
+      'Read-only diagnostic of the NT8 Strategy Analyzer optimization state — no Run click. ' +
+      'Dumps the selected tab\'s properties (names/types/values), the BacktestType enum values ' +
+      '(reveals which optimization modes exist natively), StrategyTemplate commission/WFO/optimizer ' +
+      'properties, the commission template names in dropdown (alphabetical) order, all ViewModel/tab ' +
+      'ICommand names (with CanExecute state), and every button in the SA window (content, name, ' +
+      'automation name, tooltip, enabled/visible) — use these to diagnose auto-run click failures. ' +
+      'Pass backtestType (e.g. "WalkForward", "Optimization") to switch the SA mode first so ' +
+      'mode-specific properties become visible. ' +
+      'Use before optimizer/WFO runs to verify configuration mapping and commission template selection.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        backtestType: {
+          type: 'string',
+          description: 'Optional SA mode to switch to before dumping, e.g. "Optimization", "WalkForward", "MultiObjective"',
+        },
+      },
+    },
+  },
+  {
+    name: 'nt_walk_forward_results',
+    description:
+      'Read Walk Forward Optimization results from the NT8 Strategy Analyzer DataGrid. ' +
+      'Returns per-period IS and OOS metrics. ' +
+      'Call after nt_walk_forward_run completes. ' +
+      'Returns { count, walkForwardRunning, results: [ { Period, IS_NetProfit, OOS_NetProfit, ... } ] }. ' +
+      'If walkForwardRunning=true the run is still in progress — call again after waiting.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'nt_multi_objective_run',
+    description:
+      'Open the NT8 Strategy Analyzer Multi-Objective Optimization tab, set strategy/instrument/dates, ' +
+      'then auto-click Optimize. ' +
+      'Fitness criteria (e.g. Max Net Profit + Min Drawdown) must be configured in the SA UI before calling. ' +
+      'Returns { opened, multiObjectiveTabFound, paramsSet, runClicked, vmProperties, config, next }. ' +
+      'When done, read Pareto-front results with nt_optimizer_results.',
+    inputSchema: {
+      type: 'object',
+      required: ['strategy'],
+      properties: {
+        strategy:   { type: 'string', description: 'Strategy class name, e.g. "DualTrend_MNQ_10M"' },
+        instrument: { type: 'string', description: 'LEAVE EMPTY (recommended) — the current front-month contract is selected automatically, e.g. "MNQ SEP26". Expired contracts are auto-rolled to the front month unless pinContract=true.' },
+        pinContract: { type: 'boolean', default: false, description: 'Set true ONLY to run on an older expired contract for a historical window.' },
+        interval:   { type: 'string', default: '10', description: 'Bar interval in minutes' },
+        from:       { type: 'string', description: 'Start date YYYY-MM-DD' },
+        to:         { type: 'string', description: 'End date YYYY-MM-DD' },
+        method:     { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive' },
       },
     },
   },
@@ -274,8 +603,13 @@ const TOOLS = [
   {
     name: 'nt_backtest_pnl',
     description:
-      'Read trade-by-trade results from a strategy backtest CSV log. ' +
-      'Returns the last N trades and a summary (total trades, net PnL, win rate). ' +
+      'Read trade-by-trade results from a strategy backtest CSV log. Call after nt_backtest_status ' +
+      'reports running:false. The filename is the strategy class name + ".csv", e.g. ' +
+      '"DualTrend_MNQ_10M.csv". ' +
+      'Returns the last N trades, a summary (total trades, net PnL, win rate — TRADE rows only), ' +
+      'and the PARAMS snapshot row (the exact parameter values that produced these results). ' +
+      'NOTE: the CSV is overwritten on every backtest run — copy it elsewhere before running again ' +
+      'if you need to keep results. ' +
       'Default CSV dir: /mnt/c/Claude_Trader/ninja-trade — override with BACKTEST_CSV_DIR env var.',
     inputSchema: {
       type: 'object',
@@ -315,4 +649,4 @@ const TOOLS = [
 // ── Start ─────────────────────────────────────────────────────────────────────
 const transport = new StdioServerTransport();
 await server.connect(transport);
-process.stderr.write('NinjaTrader MCP Server v2.0.0 ready\n');
+process.stderr.write('NinjaTrader MCP Server v2.3.0 ready\n');
