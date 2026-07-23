@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { readFileSync, existsSync, copyFileSync } from 'fs';
+import { readFileSync, existsSync, copyFileSync, readdirSync, statSync } from 'fs';
 import { join, basename, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { config as dotenvConfig } from 'dotenv';
@@ -239,7 +239,20 @@ export function readMarkovCsv(instrument = 'MNQ', csvDir = CSV_DIR) {
  * @param {string} [csvDir]  - override CSV_DIR (used in tests)
  */
 export function readBacktestCsv(filename, lastN = 20, csvDir = CSV_DIR) {
-  const file = join(csvDir, filename);
+  // Since 2026-07-10 strategy CSVs carry an account suffix (<Strategy>_<Account>.csv,
+  // e.g. _Backtest, _DEMO, _1307349). An exact-name match may be a STALE pre-suffix
+  // file — always resolve to the NEWEST file matching <base>.csv or <base>_*.csv.
+  const base = filename.replace(/\.csv$/i, '');
+  let resolved = filename;
+  try {
+    const candidates = readdirSync(csvDir)
+      .filter((f) => f === `${base}.csv` || (f.startsWith(`${base}_`) && f.endsWith('.csv')))
+      .map((f) => ({ f, mtime: statSync(join(csvDir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    if (candidates.length > 0) resolved = candidates[0].f;
+  } catch { /* dir unreadable — fall through to exact-name behavior */ }
+
+  const file = join(csvDir, resolved);
   if (!existsSync(file)) {
     return { trades: [], summary: null, note: `CSV not found: ${file}` };
   }
@@ -274,6 +287,8 @@ export function readBacktestCsv(filename, lastN = 20, csvDir = CSV_DIR) {
     }
 
     return {
+      csvFile: resolved,
+      csvModified: new Date(statSync(file).mtimeMs).toISOString(),
       trades: rows.slice(-lastN),
       summary: {
         total: rows.length,

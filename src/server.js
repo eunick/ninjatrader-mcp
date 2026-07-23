@@ -604,8 +604,10 @@ const TOOLS = [
     name: 'nt_backtest_pnl',
     description:
       'Read trade-by-trade results from a strategy backtest CSV log. Call after nt_backtest_status ' +
-      'reports running:false. The filename is the strategy class name + ".csv", e.g. ' +
-      '"DualTrend_MNQ_10M.csv". ' +
+      'reports running:false. Pass the strategy class name + ".csv", e.g. ' +
+      '"DualTrend_MNQ_10M.csv" — the account suffix (_Backtest, _DEMO, _<acct>) is resolved ' +
+      'automatically to the NEWEST matching file; the response reports csvFile and csvModified ' +
+      'so you can verify freshness. ' +
       'Returns the last N trades, a summary (total trades, net PnL, win rate — TRADE rows only), ' +
       'and the PARAMS snapshot row (the exact parameter values that produced these results). ' +
       'NOTE: the CSV is overwritten on every backtest run — copy it elsewhere before running again ' +
