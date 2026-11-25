@@ -7,7 +7,23 @@ import { config as dotenvConfig } from 'dotenv';
 // Load .env from the directory of this script, regardless of process.cwd()
 dotenvConfig({ path: join(dirname(fileURLToPath(import.meta.url)), '..', '.env') });
 
-const BASE_URL = process.env.NINJATRADER_LOCAL_URL || 'http://localhost:7890';
+// NINJATRADER_LOCAL_URL=auto (or unset) -> http://<WSL default gateway>:7890, read fresh from /proc/net/route
+// at startup. In WSL NAT mode the Windows host IP changes on every reboot, so a hardcoded IP goes stale.
+function wslGatewayUrl(port = 7890) {
+  try {
+    for (const line of readFileSync('/proc/net/route', 'utf8').split('\n').slice(1)) {
+      const f = line.trim().split(/\s+/);
+      if (f.length > 2 && f[1] === '00000000') {
+        const h = f[2];
+        const ip = [6, 4, 2, 0].map(i => parseInt(h.substr(i, 2), 16)).join('.');
+        return `http://${ip}:${port}`;
+      }
+    }
+  } catch { /* not Linux/WSL */ }
+  return `http://localhost:${port}`;
+}
+const _envUrl = (process.env.NINJATRADER_LOCAL_URL || '').trim();
+export const BASE_URL = (!_envUrl || _envUrl.toLowerCase() === 'auto') ? wslGatewayUrl() : _envUrl;
 export const CSV_DIR = process.env.BACKTEST_CSV_DIR || '/mnt/c/Claude_Trader/ninja-trade';
 
 // ── NinjaScript deploy paths ──────────────────────────────────────────────────
