@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, rmSync } from 'fs';
 import { join } from 'path';
-import { readMarkovCsv, readBacktestCsv } from './api.js';
+import { readMarkovCsv, readBacktestCsv, buildRunBody, DEFAULT_SLIPPAGE_TICKS } from './api.js';
 import { currentFrontMonth, normalizeInstrument } from './instrument.js';
 
 const TMP = '/tmp/nt-mcp-test';
@@ -152,6 +152,39 @@ test('normalizeInstrument: current and future contracts pass through', () => {
 
 test('normalizeInstrument: underivable strategy name throws a clear error', () => {
   assert.throws(() => normalizeInstrument({ strategy: 'SomeStrategy' }, NOW), /_MNQ_ or _MES_/);
+});
+
+// ── buildRunBody (v2.5.0 run-settings plumbing) ──────────────────────────────
+
+test('buildRunBody: slippage defaults to 1 tick and lands in execution, not params', () => {
+  const b = buildRunBody({ strategy: 'S', params: { Slippage: 9 } }, 'Backtest');
+  assert.equal(DEFAULT_SLIPPAGE_TICKS, 1);
+  assert.deepEqual(b.execution, { slippage: 1 });
+  assert.deepEqual(b.params, { Slippage: 9 }); // a strategy property of the same name is untouched
+  assert.ok(!('optimizer' in b));
+});
+
+test('buildRunBody: explicit slippage 0 is kept (legacy comparability)', () => {
+  assert.equal(buildRunBody({ strategy: 'S', slippage: 0 }, 'Backtest').execution.slippage, 0);
+});
+
+test('buildRunBody: fill settings go to execution', () => {
+  const b = buildRunBody({ strategy: 'S', orderFillResolution: 'High', fillResolutionType: 'Minute',
+    fillResolutionValue: 1, fillLimitOnTouch: false }, 'Backtest');
+  assert.deepEqual(b.execution, { slippage: 1, orderFillResolution: 'High', fillResolutionType: 'Minute',
+    fillResolutionValue: 1, fillLimitOnTouch: false });
+});
+
+test('buildRunBody: optimizer type/fitness/settings/objectives nest under optimizer', () => {
+  const b = buildRunBody({ strategy: 'S', method: 'Genetic', fitness: 'MaxSharpeRatio',
+    optimizerSettings: { Generations: 3 }, objectives: ['MaxNetProfit', 'MinDrawDown'] }, 'Optimize');
+  assert.deepEqual(b.optimizer, { type: 'Genetic', fitness: 'MaxSharpeRatio', settings: { Generations: 3 },
+    objectives: ['MaxNetProfit', 'MinDrawDown'] });
+  assert.ok(!('method' in b) && !('fitness' in b));
+});
+
+test('buildRunBody: Backtest mode never sends an optimizer block', () => {
+  assert.ok(!('optimizer' in buildRunBody({ strategy: 'S', method: 'Genetic' }, 'Backtest')));
 });
 
 // Cleanup

@@ -1,6 +1,6 @@
 {
   "name": "ninjatrader-mcp",
-  "version": "2.0.0",
+  "version": "2.5.0",
   "type": "module",
   "description": "MCP Server for NinjaTrader 8 — wraps NinjaTraderHttpServer AddOn",
   "main": "src/server.js",

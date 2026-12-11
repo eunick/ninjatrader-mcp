@@ -9,7 +9,7 @@ import { normalizeInstrument } from './instrument.js';
 
 // ── MCP Server ────────────────────────────────────────────────────────────────
 const server = new Server(
-  { name: 'ninjatrader-mcp', version: '2.3.0' },
+  { name: 'ninjatrader-mcp', version: '2.5.0' },
   { capabilities: { tools: {} } },
 );
 
@@ -67,11 +67,14 @@ async function dispatch(name, a) {
     case 'nt_backtest_run':        return api.runBacktest(normalizeInstrument(a));
     case 'nt_backtest_status':     return api.getBacktestStatus();
     case 'nt_backtest_get_params': return api.getBacktestParams();
+    case 'nt_backtest_results':    return api.getBacktestResults(a);
     case 'nt_optimizer_run':          return api.runOptimizer(normalizeInstrument(a));
-    case 'nt_optimizer_results':      return api.getOptimizerResults();
+    case 'nt_optimizer_results':      return api.getOptimizerResults(a);
+    case 'nt_optimizer_confirm_best': return api.confirmBest(a);
+    case 'nt_dismiss_popups':         return api.dismissPopups();
     case 'nt_optimizer_inspect':      return api.inspectOptimizer(a.backtestType);
     case 'nt_walk_forward_run':       return api.runWalkForward(normalizeInstrument(a));
-    case 'nt_walk_forward_results':   return api.getWalkForwardResults();
+    case 'nt_walk_forward_results':   return api.getWalkForwardResults(a);
     case 'nt_multi_objective_run':    return api.runMultiObjective(normalizeInstrument(a));
     case 'nt_strategy_deploy': {
       // All-in-one: copy → compile (NT8 internal compiler — reliable) → check errors
@@ -92,6 +95,40 @@ async function dispatch(name, a) {
       throw new Error(`Unknown tool: ${name}`);
   }
 }
+
+// ── Shared schema fragments (v2.5.0) ──────────────────────────────────────────
+// Execution realism — applied to the SA StrategyTemplate and READ BACK in the response "settings" block;
+// each results row's meta.execution shows what the run entry actually recorded.
+const EXECUTION_PROPS = {
+  slippage: { type: 'number', default: 1,
+    description: 'Slippage in ticks for market / stop-market / MIT fills (limit orders never slip). DEFAULT 1 ' +
+      '(the SA template default is 0, which flatters results vs the research 1-tick cost model). 0 = legacy comparability.' },
+  orderFillResolution: { type: 'string', enum: ['Standard', 'High'],
+    description: 'Standard = fills from the backtest bars split into 3 virtual bars (fast). High = fills from a finer ' +
+      'series (fillResolutionType/Value). NT8 does not allow High for multi-series / multi-instrument strategies or Tick Replay.' },
+  fillResolutionType: { type: 'string', enum: ['Tick', 'Second', 'Minute', 'Day'], description: 'High fill resolution series type (e.g. Minute)' },
+  fillResolutionValue: { type: 'number', description: 'High fill resolution series value (e.g. 1)' },
+  fillLimitOnTouch: { type: 'boolean', description: 'true = limit orders fill on a single touch (optimistic); default false (needs trade-through)' },
+  fillType: { type: 'string', description: 'Historical FillType NinjaScript class (stock NT8: DefaultFillType); list via nt_optimizer_inspect extra.fillTypes' },
+};
+const OPTIMIZER_PROPS = {
+  method: { type: 'string', default: 'Exhaustive',
+    description: 'Optimizer: "Exhaustive" (DefaultOptimizer, every combination), "Genetic" (GeneticOptimizer — approximate, ' +
+      'leaves grid holes), or any Optimizer class name from nt_optimizer_inspect extra.optimizers. Read back in settings.optimizer.type.' },
+  optimizerSettings: { type: 'object', additionalProperties: true,
+    description: 'Optimizer properties, e.g. Genetic {"Generations":5,"GenerationSize":25,"MutationRatePercent":2,' +
+      '"CrossoverRatePecent":80 (NT8 spelling),"ConvergenceThreshold":20,"MinimumPerformance":0,"MutationStrengthPercent":25,' +
+      '"ResetSizePercent":3,"StabilitySizePercent":4}; KeepBestResults is forced to 1000 unless given.' },
+  fitness: { type: 'string',
+    description: 'OptimizationFitness class (what NT8 ranks/keeps by and what Genetic evolves toward): MaxNetProfit, ' +
+      'MaxProfitFactor, MaxSharpeRatio, MaxSortinoRatio, MinDrawDown, MaxR2, MaxStrength, MaxUlcerRatio, MaxWinLossRatio, … ' +
+      '(+Long/Short variants). Omit = keep the SA\'s current fitness (read back in settings.fitness).' },
+};
+const RESULTS_PROPS = {
+  top: { type: 'number', description: 'Rows to return, best net first (0 = all rows)' },
+  compact: { type: 'boolean', default: true, description: 'Drop the long display-name params string (paramsMap keeps the values)' },
+  raw: { type: 'boolean', default: false, description: 'Legacy full dump of SA log entries (diagnostics only)' },
+};
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
 const TOOLS = [
@@ -360,7 +397,9 @@ const TOOLS = [
       'requested, the strategy is not compiled in NT8 — run nt_compile_internal, then retry this tool. ' +
       '(c) the call timed out → the run may still have started; check nt_backtest_status, then retry. ' +
       'Optional "params" overrides strategy property values (names must match nt_backtest_get_params ' +
-      'output). Commission is always included; BacktestType is always forced to Backtest.',
+      'output). Commission is always included; BacktestType is always forced to Backtest. ' +
+      'Execution realism: slippage defaults to 1 tick; orderFillResolution/fillResolution*/fillLimitOnTouch optional. ' +
+      'The response "settings" block is read back from NT8. NT8\'s own metrics for the run: nt_backtest_results.',
     inputSchema: {
       type: 'object',
       required: ['strategy'],
@@ -373,6 +412,7 @@ const TOOLS = [
         to:         { type: 'string', description: 'End date YYYY-MM-DD' },
         commissionTemplate: { type: 'string',
                       description: 'Commission template name. Empty → first template in the SA dropdown.' },
+        ...EXECUTION_PROPS,
         params: {
           type: 'object',
           description:
@@ -413,7 +453,8 @@ const TOOLS = [
       'Check runStarted (NOT runClicked) in the response: runStarted=true means the optimization is ' +
       'verifiably running (runEvidence shows the signal). runStarted=false means config was applied but ' +
       'the run must be started manually in NT8. ' +
-      'When done, read results with nt_optimizer_results.',
+      'When done, read results with nt_optimizer_results, then nt_optimizer_confirm_best. ' +
+      'The response "settings" block reads back the optimizer class + its settings, fitness and execution realism.',
     inputSchema: {
       type: 'object',
       required: ['strategy'],
@@ -424,8 +465,8 @@ const TOOLS = [
         interval:   { type: 'string', default: '10', description: 'Bar interval in minutes' },
         from:       { type: 'string', description: 'Start date YYYY-MM-DD' },
         to:         { type: 'string', description: 'End date YYYY-MM-DD' },
-        method:     { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive',
-                      description: 'Optimization method: Exhaustive (tries every combination) or Genetic (faster heuristic)' },
+        ...OPTIMIZER_PROPS,
+        ...EXECUTION_PROPS,
         commissionTemplate: { type: 'string',
                       description: 'Commission template name. Empty → first template in the SA dropdown (returned in config.commissionTemplate for verification).' },
         params:     {
@@ -451,8 +492,49 @@ const TOOLS = [
     description:
       'Read optimization results from the NT8 Strategy Analyzer results DataGrid via WPF visual-tree reflection. ' +
       'Call after nt_optimizer_run completes. ' +
-      'Returns { count, optimizerRunning, results: [ { param1, param2, NetProfit, ProfitFactor, ... } ] }. ' +
-      'If optimizerRunning=true the optimizer is still running — call again after waiting.',
+      'Returns { count, optimizerRunning, runInProgress, stale, meta (incl. meta.execution = slippage/fill the run ' +
+      'entry recorded), results: [ { paramsMap, TotalNetProfit, ProfitFactor, MaxDrawdown, SharpeRatio, ' +
+      'RecoveryFactor, metrics: { SortinoRatio, AverageWinningTrade, AverageLosingTrade, RatioAvgWinAvgLoss, ' +
+      'MaxConsecLosers, RSquared, UlcerIndex, ProfitPerMonth, Commission, TotalSlippage, … } } ] }. ' +
+      'Multi-Objective: rows are EVERY evaluated combo — compute the Pareto frontier yourself. ' +
+      'If runInProgress/optimizerRunning=true the run is still going — call again after waiting.',
+    inputSchema: { type: 'object', properties: { ...RESULTS_PROPS } },
+  },
+  {
+    name: 'nt_optimizer_confirm_best',
+    description:
+      'Re-run the best row of the newest optimization (by rankBy, default TotalNetProfit) as a single Backtest with ' +
+      'its FULL paramsMap, same instrument/dates/interval and execution settings; waits for it, checks it reconciles ' +
+      '(trades equal, net within $1), archives the strategy CSV to ninja-trade/optimizer_best/ and appends ' +
+      'ninja-trade/optimizer_ledger.csv. Raw-net ranking is a quick look only — the /nt-optimize skill picks plateau ' +
+      'finalists instead.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rankBy: { type: 'string', default: 'TotalNetProfit', description: 'Row field or metrics field to rank by, e.g. SharpeRatio, RecoveryFactor, SortinoRatio' },
+        minTrades: { type: 'number', default: 1, description: 'Ignore rows with fewer trades' },
+        slippage: { type: 'number', description: 'Override slippage ticks (default = what the sweep entry recorded)' },
+        orderFillResolution: { type: 'string', enum: ['Standard', 'High'] },
+        commissionTemplate: { type: 'string' },
+        interval: { type: 'string', description: 'Override interval (default parsed from the sweep data series)' },
+        waitSeconds: { type: 'number', default: 600 },
+      },
+    },
+  },
+  {
+    name: 'nt_backtest_results',
+    description:
+      'NT8\'s own performance numbers for the newest Strategy Analyzer Backtest (no strategy CSV needed): ' +
+      'TotalNetProfit, ProfitFactor, MaxDrawdown, SharpeRatio, RecoveryFactor, metrics {SortinoRatio, avg win/loss, ' +
+      'RatioAvgWinAvgLoss, MaxConsecLosers, Commission, TotalSlippage, …} and meta.execution (slippage / fill type the ' +
+      'run used). stale=true → the newest entry predates the last nt_backtest_run: your run has not posted yet.',
+    inputSchema: { type: 'object', properties: { ...RESULTS_PROPS } },
+  },
+  {
+    name: 'nt_dismiss_popups',
+    description:
+      'Close NinjaTrader message-box popups (e.g. "You must have at least two optimization fitnesses selected") that a ' +
+      'failed automated run left open, and return their text. Popups block further Strategy Analyzer automation.',
     inputSchema: { type: 'object', properties: {} },
   },
 
@@ -481,7 +563,8 @@ const TOOLS = [
         interval:    { type: 'string', default: '10', description: 'Bar interval in minutes' },
         from:        { type: 'string', description: 'Start date YYYY-MM-DD' },
         to:          { type: 'string', description: 'End date YYYY-MM-DD' },
-        method:      { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive' },
+        ...OPTIMIZER_PROPS,
+        ...EXECUTION_PROPS,
         anchored:    { type: 'boolean', default: false, description: 'true → Anchored WFO (BacktestType=WalkForwardAnchored): in-sample start fixed at "from", OOS rolls forward' },
         optimizationDays: { type: 'number', description: 'In-sample window in days (template OptimizationPeriod)' },
         testDays:    { type: 'number', description: 'Out-of-sample window in days (template TestPeriod)' },
@@ -518,7 +601,10 @@ const TOOLS = [
       'automation name, tooltip, enabled/visible) — use these to diagnose auto-run click failures. ' +
       'Pass backtestType (e.g. "WalkForward", "Optimization") to switch the SA mode first so ' +
       'mode-specific properties become visible. ' +
-      'Use before optimizer/WFO runs to verify configuration mapping and commission template selection.',
+      'Use before optimizer/WFO runs to verify configuration mapping and commission template selection. ' +
+      'extra.optimizers lists Optimizer classes with default settings (DefaultOptimizer, GeneticOptimizer, ' +
+      'StrategyGenerator = AI Generate), extra.fitnesses the OptimizationFitness classes, extra.fillTypes the FillType ' +
+      'classes; templateProperties include Slippage / OrderFillResolution* / IsFillLimitOnTouch / Calculate.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -535,18 +621,21 @@ const TOOLS = [
       'Read Walk Forward Optimization results from the NT8 Strategy Analyzer DataGrid. ' +
       'Returns per-period IS and OOS metrics. ' +
       'Call after nt_walk_forward_run completes. ' +
-      'Returns { count, walkForwardRunning, results: [ { Period, IS_NetProfit, OOS_NetProfit, ... } ] }. ' +
-      'If walkForwardRunning=true the run is still in progress — call again after waiting.',
-    inputSchema: { type: 'object', properties: {} },
+      'Returns { count, walkForwardRunning, runInProgress, meta, results: [ per OOS period: from/to, paramsMap of the ' +
+      'combination chosen on the preceding optimization window, metrics ] }; warning is set when the newest entry is ' +
+      'not a walk-forward run. If walkForwardRunning/runInProgress=true call again after waiting.',
+    inputSchema: { type: 'object', properties: { ...RESULTS_PROPS } },
   },
   {
     name: 'nt_multi_objective_run',
     description:
       'Open the NT8 Strategy Analyzer Multi-Objective Optimization tab, set strategy/instrument/dates, ' +
       'then auto-click Optimize. ' +
-      'Fitness criteria (e.g. Max Net Profit + Min Drawdown) must be configured in the SA UI before calling. ' +
-      'Returns { opened, multiObjectiveTabFound, paramsSet, runClicked, vmProperties, config, next }. ' +
-      'When done, read Pareto-front results with nt_optimizer_results.',
+      'Pass objectives (>= 2 OptimizationFitness names, e.g. ["MaxNetProfit","MinDrawDown"]) and params ranges like ' +
+      'nt_optimizer_run. NT8 allows only the Default (Exhaustive) optimizer here. Check runStarted and ' +
+      'settings.objectives (read back). When done, nt_optimizer_results returns every evaluated combo — compute the ' +
+      'Pareto frontier on the chosen objectives yourself. Fewer than 2 objectives → NT8 shows a popup and does not ' +
+      'run (close it with nt_dismiss_popups).',
     inputSchema: {
       type: 'object',
       required: ['strategy'],
@@ -557,7 +646,19 @@ const TOOLS = [
         interval:   { type: 'string', default: '10', description: 'Bar interval in minutes' },
         from:       { type: 'string', description: 'Start date YYYY-MM-DD' },
         to:         { type: 'string', description: 'End date YYYY-MM-DD' },
-        method:     { type: 'string', enum: ['Exhaustive', 'Genetic'], default: 'Exhaustive' },
+        objectives: { type: 'array', items: { type: 'string' }, minItems: 2,
+                      description: 'OptimizationFitness class names, e.g. ["MaxNetProfit","MinDrawDown","MaxSharpeRatio"]' },
+        commissionTemplate: { type: 'string' },
+        ...EXECUTION_PROPS,
+        params: {
+          type: 'object',
+          description: 'Optimization parameter ranges, same shape as nt_optimizer_run (min==max locks a value).',
+          additionalProperties: {
+            type: 'object',
+            properties: { min: { type: 'number' }, max: { type: 'number' }, step: { type: 'number' } },
+            required: ['min', 'max', 'step'],
+          },
+        },
       },
     },
   },
@@ -651,4 +752,4 @@ const TOOLS = [
 // ── Start ─────────────────────────────────────────────────────────────────────
 const transport = new StdioServerTransport();
 await server.connect(transport);
-process.stderr.write('NinjaTrader MCP Server v2.3.0 ready\n');
+process.stderr.write('NinjaTrader MCP Server v2.5.0 ready\n');

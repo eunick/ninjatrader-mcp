@@ -2,7 +2,7 @@
 
 ## Done
 
-- [x] MCP server using @modelcontextprotocol/sdk (v2.3.0)
+- [x] MCP server using @modelcontextprotocol/sdk (v2.5.0)
 - [x] 32 tools: health, accounts, balance, positions, orders, market data, NinjaScript, CSV readers,
       strategy deploy/compile, Strategy Analyzer backtest/optimizer/walk-forward/multi-objective
 - [x] Unit tests for CSV readers (8/8 pass)
@@ -16,6 +16,8 @@
 - [x] nt_walk_forward_run/results — day-based WFO, including native Anchored WFO
 - [x] nt_multi_objective_run — Pareto-front multi-objective optimization
 - [x] src/instrument.js — auto-resolves bare/expired contract names to current front month
+- [x] v2.5.0 (2026-12-12): execution realism (slippage default 1 tick, fill resolution), real Genetic optimizer,
+      fitness, Multi-Objective objectives, confirm_best, backtest_results, dismiss_popups, extra metrics
 
 ## To activate in Claude Code
 

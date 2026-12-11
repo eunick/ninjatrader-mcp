@@ -1,11 +1,12 @@
 import axios from 'axios';
-import { readFileSync, existsSync, copyFileSync, readdirSync, statSync } from 'fs';
+import { readFileSync, existsSync, copyFileSync, readdirSync, statSync, mkdirSync, appendFileSync } from 'fs';
 import { join, basename, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { config as dotenvConfig } from 'dotenv';
 
 // Load .env from the directory of this script, regardless of process.cwd()
-dotenvConfig({ path: join(dirname(fileURLToPath(import.meta.url)), '..', '.env') });
+// quiet: dotenv 17 prints a banner to stdout, which is the MCP stdio channel
+dotenvConfig({ path: join(dirname(fileURLToPath(import.meta.url)), '..', '.env'), quiet: true });
 
 // NINJATRADER_LOCAL_URL=auto (or unset) -> http://<WSL default gateway>:7890, read fresh from /proc/net/route
 // at startup. In WSL NAT mode the Windows host IP changes on every reboot, so a hardcoded IP goes stale.
@@ -29,8 +30,21 @@ export const CSV_DIR = process.env.BACKTEST_CSV_DIR || '/mnt/c/Claude_Trader/nin
 // ── NinjaScript deploy paths ──────────────────────────────────────────────────
 const NINJASCRIPTS_SRC = process.env.NINJASCRIPTS_SRC ||
   '/home/eunick/ninja/ninja-scripts/ninjascripts';
-const NT8_STRATEGIES_DIR = process.env.NT8_STRATEGIES_DIR ||
-  '/mnt/c/Users/dcalu/OneDrive/Documents/NinjaTrader 8/bin/Custom/Strategies';
+// Auto-detect the LOCAL NT8 Strategies folder: the Windows user name differs per PC (dcalu vs eunick) and
+// Documents may or may not be under OneDrive. Override with NT8_STRATEGIES_DIR.
+function detectNt8StrategiesDir() {
+  const tails = ['OneDrive/Documents/NinjaTrader 8/bin/Custom/Strategies', 'Documents/NinjaTrader 8/bin/Custom/Strategies'];
+  try {
+    for (const user of readdirSync('/mnt/c/Users')) {
+      for (const t of tails) {
+        const d = join('/mnt/c/Users', user, t);
+        if (existsSync(d)) return d;
+      }
+    }
+  } catch { /* not WSL */ }
+  return '/mnt/c/Users/Public/Documents/NinjaTrader 8/bin/Custom/Strategies';
+}
+export const NT8_STRATEGIES_DIR = process.env.NT8_STRATEGIES_DIR || detectNt8StrategiesDir();
 
 // ── HTTP helper ───────────────────────────────────────────────────────────────
 async function request(method, path, data = null, timeoutMs = 10000) {
@@ -157,7 +171,45 @@ export function getCompileErrors(path) {
  */
 // 30s client timeout — the first run after the SA opens can exceed the default 10s,
 // and a client-side timeout makes callers wrongly conclude the run failed.
-export const runBacktest = (args) => request('POST', '/api/backtest/run', { ...args, timeout: 15000 }, 30000);
+export const runBacktest = (args) =>
+  request('POST', '/api/backtest/run', { ...buildRunBody(args, 'Backtest'), timeout: 15000 }, 60000);
+
+// ── Run-settings plumbing (v2.5.0) ────────────────────────────────────────────
+// MCP args are flat; the AddOn takes nested "execution" / "optimizer" objects so the names can never collide
+// with a strategy property inside "params". Slippage defaults to 1 tick (user decision 2026-12-12: the SA
+// template default is 0, which makes every NT8 result optimistic vs the 1-tick research cost model).
+export const DEFAULT_SLIPPAGE_TICKS = 1;
+const EXEC_KEYS = ['orderFillResolution', 'fillResolutionType', 'fillResolutionValue', 'fillLimitOnTouch', 'fillType'];
+
+export function buildRunBody(args = {}, mode = 'Backtest') {
+  const {
+    slippage, orderFillResolution, fillResolutionType, fillResolutionValue, fillLimitOnTouch, fillType,
+    method, fitness, objectives, optimizerSettings, ...rest
+  } = args;
+  const execution = { slippage: slippage ?? DEFAULT_SLIPPAGE_TICKS };
+  const given = { orderFillResolution, fillResolutionType, fillResolutionValue, fillLimitOnTouch, fillType };
+  for (const k of EXEC_KEYS) if (given[k] !== undefined) execution[k] = given[k];
+  const body = { ...rest, execution };
+  if (mode !== 'Backtest') {
+    const optimizer = {};
+    if (method) optimizer.type = method;
+    if (fitness) optimizer.fitness = fitness;
+    if (objectives?.length) optimizer.objectives = objectives;
+    if (optimizerSettings && Object.keys(optimizerSettings).length) optimizer.settings = optimizerSettings;
+    if (Object.keys(optimizer).length) body.optimizer = optimizer;
+  }
+  return body;
+}
+
+const resultsQs = ({ top, compact = true, raw = false } = {}, defTop) =>
+  `?top=${top ?? defTop}&compact=${compact ? 1 : 0}${raw ? '&raw=1' : ''}`;
+
+/** SA's own metrics for the newest Backtest entry (stale=true → your run has not posted yet). */
+export const getBacktestResults = (opts = {}) =>
+  request('GET', `/api/backtest/results${resultsQs(opts, 1)}`, null, 60000);
+
+/** Close NT8 message-box popups left by a failed automated run; returns their text. */
+export const dismissPopups = () => request('POST', '/api/debug/dismiss_popups', {}, 20000);
 
 /**
  * Poll whether a backtest is currently running in the Strategy Analyzer.
@@ -178,14 +230,15 @@ export const getBacktestParams = () => request('GET', '/api/backtest/params');
  * method: "Exhaustive" (default) | "Genetic"
  * Returns { opened, optimizeTabFound, paramsSet, runClicked, vmProperties, config, next }
  */
-export const runOptimizer = (args) => request('POST', '/api/optimizer/run', args, 30000);
+export const runOptimizer = (args) => request('POST', '/api/optimizer/run', buildRunBody(args, 'Optimize'), 60000);
 
 /**
  * Read optimizer results from the SA results DataGrid via WPF visual-tree reflection.
  * Call after runOptimizer completes (poll until optimizerRunning=false).
  * Returns { count, optimizerRunning, results: [ { param1, param2, ..., NetProfit, ... } ] }
  */
-export const getOptimizerResults = () => request('GET', '/api/optimizer/results');
+export const getOptimizerResults = (opts = {}) =>
+  request('GET', `/api/optimizer/results${resultsQs(opts, 25)}`, null, 60000);
 
 /**
  * Open the SA Walk Forward Optimization tab, set strategy/instrument/dates/WF params, click Run.
@@ -193,13 +246,20 @@ export const getOptimizerResults = () => request('GET', '/api/optimizer/results'
  * inSamplePct: % of data used for in-sample (default 70)
  * periods: number of walk-forward segments (default 4)
  */
-export const runWalkForward = (args) => request('POST', '/api/optimizer/walk_forward', args, 20000);
+export const runWalkForward = (args) =>
+  request('POST', '/api/optimizer/walk_forward', buildRunBody(args, 'WalkForward'), 60000);
 
 /**
  * Read Walk Forward results from the SA DataGrid.
  * Looks for IS/OOS/period columns first; falls back to profit/trade columns.
  */
-export const getWalkForwardResults = () => request('GET', '/api/optimizer/walk_forward_results');
+export async function getWalkForwardResults(opts = {}) {
+  const r = await request('GET', `/api/optimizer/walk_forward_results${resultsQs(opts, 50)}`, null, 60000);
+  const act = r?.meta?.action ?? '';
+  if (act && !/walk/i.test(act))
+    r.warning = `Newest Strategy Analyzer entry is a ${act} run, not a walk-forward — no WFO has posted yet.`;
+  return r;
+}
 
 /**
  * Read-only diagnostic dump of the SA optimization state — tab properties,
@@ -219,7 +279,79 @@ export const inspectOptimizer = (backtestType) =>
  * args: { strategy, instrument, interval, from, to, method }
  * Fitness criteria are configured in the SA UI before calling this.
  */
-export const runMultiObjective = (args) => request('POST', '/api/optimizer/multi_objective', args, 20000);
+export const runMultiObjective = (args) =>
+  request('POST', '/api/optimizer/multi_objective', buildRunBody(args, 'MultiObjective'), 60000);
+
+// ── confirm best (v2.5.0) ─────────────────────────────────────────────────────
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Re-run the best optimizer row as a single Backtest with its FULL paramsMap (NT8 carries unpassed values
+ * over), the same instrument/dates/interval, and the given execution settings; check it reconciles with the
+ * sweep row; archive the strategy CSV; append optimizer_ledger.csv. rankBy: any numeric row field.
+ */
+export async function confirmBest({ rankBy = 'TotalNetProfit', minTrades = 1, interval, slippage,
+  orderFillResolution, commissionTemplate, waitSeconds = 600 } = {}) {
+  const r = await getOptimizerResults({ top: 0 });
+  if (r.runInProgress || r.optimizerRunning) throw new Error('Optimizer still running — wait, then retry.');
+  const meta = r.meta || {};
+  if (!/optimi|multi/i.test(meta.action || ''))
+    throw new Error(`Newest SA entry is '${meta.action}', not an optimization — nothing to confirm.`);
+  const rows = (r.results || []).filter((x) => x.wfSummary !== 'True' && (x.TotalNumTrades ?? 0) >= minTrades);
+  if (!rows.length) throw new Error('No optimizer rows meet minTrades.');
+  const val = (x) => (typeof x[rankBy] === 'number' ? x[rankBy] : x.metrics?.[rankBy] ?? -Infinity);
+  const best = rows.reduce((a, b) => (val(b) > val(a) ? b : a));
+  const iv = interval ?? String(meta.dataSeries || '').match(/^(\d+)\s*Minute/i)?.[1] ?? '10';
+  const started = Date.now();
+  const run = await runBacktest({
+    strategy: meta.strategy, instrument: meta.instrument, interval: iv, from: meta.from, to: meta.to,
+    params: best.paramsMap, slippage: slippage ?? Number(meta.execution?.slippage ?? DEFAULT_SLIPPAGE_TICKS),
+    orderFillResolution: orderFillResolution ?? (meta.execution?.fillType || undefined),
+    commissionTemplate: commissionTemplate ?? meta.commissionTemplate,
+  });
+  if (!run.runStarted) return { error: 'Confirm backtest did not start', run };
+  let bt = null;
+  for (const deadline = Date.now() + waitSeconds * 1000; Date.now() < deadline;) {
+    await sleep(4000);
+    const st = await getBacktestStatus().catch(() => ({ running: true }));
+    if (st.running) continue;
+    bt = await getBacktestResults({ top: 1 }).catch(() => null);
+    if (bt && !bt.stale && !bt.runInProgress && bt.results?.length) break;
+    bt = null;
+  }
+  if (!bt) return { error: 'Timed out waiting for the confirm backtest', best };
+  const row = bt.results[0];
+  const reconciled = row.TotalNumTrades === best.TotalNumTrades
+    && Math.abs((row.TotalNetProfit ?? 0) - (best.TotalNetProfit ?? 0)) <= 1;
+  // Archive the strategy CSV written by the single backtest (sweeps leave it at the LAST iteration)
+  let csvArchive = null;
+  try {
+    const cands = readdirSync(CSV_DIR)
+      .filter((f) => f.startsWith(meta.strategy) && f.endsWith('.csv') && !f.includes('_archive_'))
+      .map((f) => ({ f, m: statSync(join(CSV_DIR, f)).mtimeMs }))
+      .filter((x) => x.m >= started - 2000)
+      .sort((a, b) => b.m - a.m);
+    if (cands.length) {
+      const outDir = join(CSV_DIR, 'optimizer_best');
+      mkdirSync(outDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+      csvArchive = join(outDir, `${meta.strategy}_${stamp}.csv`);
+      copyFileSync(join(CSV_DIR, cands[0].f), csvArchive);
+    }
+  } catch { /* strategy may not write a CSV — NT8 metrics are still authoritative */ }
+  const ledger = join(CSV_DIR, 'optimizer_ledger.csv');
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  if (!existsSync(ledger))
+    appendFileSync(ledger, 'date,strategy,instrument,interval,from,to,rankBy,slippage,fill,sweepTrades,sweepNet,'
+      + 'confirmTrades,confirmNet,confirmPF,confirmMaxDD,reconciled,params,csvArchive\n');
+  appendFileSync(ledger, [new Date().toISOString(), meta.strategy, meta.instrument, iv, meta.from, meta.to, rankBy,
+    bt.meta?.execution?.slippage, bt.meta?.execution?.fillType, best.TotalNumTrades, best.TotalNetProfit,
+    row.TotalNumTrades, row.TotalNetProfit, row.ProfitFactor, row.MaxDrawdown, reconciled,
+    JSON.stringify(best.paramsMap), csvArchive].map(q).join(',') + '\n');
+  return { reconciled, rankBy, best, confirm: row, confirmMeta: bt.meta, csvArchive, ledger,
+    note: reconciled ? 'Backtest reproduces the sweep row.'
+      : 'Does NOT reconcile — check execution settings (slippage/fill) match the sweep, and the PARAMS row.' };
+}
 
 // ── CSV readers ───────────────────────────────────────────────────────────────
 

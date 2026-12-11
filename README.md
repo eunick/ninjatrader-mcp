@@ -53,7 +53,7 @@ Claude Code will auto-start the MCP server on next launch. Verify with:
 Use nt_health_check to verify NinjaTrader is connected
 ```
 
-## Available Tools (32)
+## Available Tools (36)
 
 ### Health
 - `nt_health_check` — verify NT8 is running
@@ -100,13 +100,27 @@ Use nt_health_check to verify NinjaTrader is connected
 
 ### Strategy Analyzer — Optimizer / Walk-Forward / Multi-Objective
 - `nt_optimizer_run` — configure and run a parameter-sweep optimization
-- `nt_optimizer_results` — read optimization results from the results DataGrid
+- `nt_optimizer_results` — rows of the newest run (`top`, `compact` default true, `raw`)
 - `nt_optimizer_inspect` — read-only diagnostic of Strategy Analyzer optimization state (tab
   properties, BacktestType enum values, commission templates, ICommand/button states) — no Run click
 - `nt_walk_forward_run` — run day-based Walk Forward Optimization (`optimizationDays`/`testDays`),
   including native Anchored WFO (`anchored: true`)
 - `nt_walk_forward_results` — read per-period IS/OOS walk-forward results
-- `nt_multi_objective_run` — run Multi-Objective Optimization (Pareto front, read via `nt_optimizer_results`)
+- `nt_multi_objective_run` — Multi-Objective Optimization: pass `objectives` (≥ 2 fitness names) + `params`;
+  `nt_optimizer_results` returns every evaluated combo — compute the Pareto frontier client-side
+- `nt_optimizer_confirm_best` — re-run the best row (`rankBy`) as a Backtest with its full paramsMap, reconcile,
+  archive the CSV to `optimizer_best/`, append `optimizer_ledger.csv`
+- `nt_backtest_results` — NT8's own metrics for the newest backtest (no strategy CSV needed)
+- `nt_dismiss_popups` — close NT8 message boxes left by a failed automated run and return their text
+
+### Run settings (v2.5.0) — all run tools
+- `slippage` (ticks, **default 1** — the SA template default is 0), `orderFillResolution` (`Standard`/`High`),
+  `fillResolutionType`/`fillResolutionValue`, `fillLimitOnTouch`, `fillType`
+- optimization tools: `method` (Exhaustive / Genetic / any Optimizer class), `optimizerSettings`
+  (e.g. Genetic `Generations`, `GenerationSize`), `fitness` (any OptimizationFitness class)
+- every run response carries a `settings` block READ BACK from NT8; results rows carry `meta.execution`
+  (what the run entry recorded), `metrics` (Sortino, avg win/loss, consecutive losers, …) and `RecoveryFactor`
+- validated end to end on 2026-12-12 — see ninja-scripts `docs/reference/NT8_MCP_AUDIT.md`
 
 ### Trading-Specific (read local files, NT8 not required)
 - `nt_markov_regime` — latest Bull/Bear/Sideways regime from CSV
